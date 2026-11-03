@@ -319,6 +319,12 @@ export type AgentCommandGlobalAction =
   | {
       action: 'system_repair'
     }
+  | {
+      action: 'query'
+      keyword_template: string
+      expand_template: string
+      allow_any_sender: boolean
+    }
 
 export type AgentCommandBlock =
   | {

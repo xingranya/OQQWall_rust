@@ -36,6 +36,7 @@ import {
   AGENT_GLOBAL_ACTION_OPTIONS,
   AGENT_QUEUE_INSERT_POSITION_OPTIONS,
   AGENT_REVIEW_ACTION_OPTIONS,
+  AGENT_QUERY_SENDER_SCOPE_OPTIONS,
   AGENT_SHORTCUT_SCOPE_OPTIONS,
   EmptyPanel,
   type AgentGlobalActionKey,
@@ -1084,10 +1085,19 @@ function registerAgentCommandBlocks() {
           options: dropdownOptions(AGENT_SHORTCUT_SCOPE_OPTIONS),
         },
       ],
+      message4: '查询 QQ 投稿范围 %1',
+      args4: [
+        {
+          type: 'field_dropdown',
+          name: 'QUERY_SENDER_SCOPE',
+          options: dropdownOptions(AGENT_QUERY_SENDER_SCOPE_OPTIONS),
+        },
+      ],
       previousStatement: null,
       nextStatement: null,
       style: 'system_blocks',
-      tooltip: '执行一个全局系统动作；不同动作会读取不同参数。',
+      tooltip:
+        '执行一个全局系统动作；不同动作会读取不同参数。查询：参数 A 为「<数字> [展开]」，参数 B 填「展开」时发送完整结果文件；查询 QQ 投稿范围为「仅本人」时，非积木管理员只能查询本人 QQ 的投稿。',
     },
     {
       type: IF_BLOCK_TYPE,
@@ -1525,6 +1535,11 @@ function createBlocklyBlock(
       setBlocklyTextInput(block, 'ARG_A', globalActionArgumentA(agentBlock.action))
       setBlocklyTextInput(block, 'ARG_B', globalActionArgumentB(agentBlock.action))
       setBlocklyField(block, 'SCOPE', globalActionScope(agentBlock.action))
+      setBlocklyField(
+        block,
+        'QUERY_SENDER_SCOPE',
+        agentBlock.action.action === 'query' && agentBlock.action.allow_any_sender ? 'any' : 'self'
+      )
       break
     case 'if':
       setBlocklyConditionInput(block, 'CONDITION', agentBlock.condition)
@@ -1781,7 +1796,8 @@ function blocklyBlockToAgentBlock(block: Blockly.Block): AgentCommandBlock | nul
           readGlobalActionKey(readBlocklyField(block, 'ACTION')),
           readBlocklyTextInput(block, 'ARG_A'),
           readBlocklyTextInput(block, 'ARG_B'),
-          readShortcutScope(readBlocklyField(block, 'SCOPE'))
+          readShortcutScope(readBlocklyField(block, 'SCOPE')),
+          readBlocklyField(block, 'QUERY_SENDER_SCOPE') === 'any'
         ),
       }
     case IF_BLOCK_TYPE:
@@ -1877,7 +1893,8 @@ function buildGlobalActionFromBlockly(
   action: AgentGlobalActionKey,
   argA: string,
   argB: string,
-  scope: AgentCommandShortcutScope
+  scope: AgentCommandShortcutScope,
+  queryAllowAnySender: boolean
 ): AgentCommandGlobalAction {
   const valueA = argA.trim()
   switch (action) {
@@ -1891,6 +1908,13 @@ function buildGlobalActionFromBlockly(
       return { action, sender_id: valueA }
     case 'set_external_number':
       return { action, value_template: valueA }
+    case 'query':
+      return {
+        action,
+        keyword_template: valueA,
+        expand_template: argB.trim(),
+        allow_any_sender: queryAllowAnySender,
+      }
     case 'quick_reply_add':
       return { action, key_template: valueA, text_template: argB }
     case 'quick_reply_delete':
@@ -1933,6 +1957,8 @@ function globalActionArgumentA(action: AgentCommandGlobalAction) {
       return action.sender_id
     case 'set_external_number':
       return action.value_template
+    case 'query':
+      return action.keyword_template
     case 'quick_reply_add':
     case 'quick_reply_delete':
     case 'shortcut_add':
@@ -1951,6 +1977,8 @@ function globalActionArgumentB(action: AgentCommandGlobalAction) {
       return action.text_template
     case 'shortcut_add':
       return action.definition_template
+    case 'query':
+      return action.expand_template
     default:
       return ''
   }
@@ -2031,6 +2059,13 @@ function buildDefaultGlobalAction(action: AgentGlobalActionKey): AgentCommandGlo
       return { action, sender_id: '' }
     case 'set_external_number':
       return { action, value_template: '' }
+    case 'query':
+      return {
+        action,
+        keyword_template: '<command_args>',
+        expand_template: '',
+        allow_any_sender: false,
+      }
     case 'quick_reply_add':
       return { action, key_template: '', text_template: '' }
     case 'quick_reply_delete':

@@ -58,11 +58,11 @@ use tokio_tungstenite::{
 
 use crate::blob_cache;
 use crate::shortcut::{
-    RAW_BUILTIN_PREFIX, ShortcutTemplateContext, is_builtin_review_command_name,
-    parse_builtin_global_action, parse_builtin_review_action, parse_global_shortcut_actions,
-    parse_review_shortcut_actions, shortcut_field_name, shortcut_scope_label,
-    validate_global_shortcut_definition, validate_review_shortcut_definition,
-    validate_shortcut_name,
+    QUERY_EXPAND_KEYWORD, RAW_BUILTIN_PREFIX, ShortcutTemplateContext,
+    is_builtin_review_command_name, parse_builtin_global_action, parse_builtin_review_action,
+    parse_global_shortcut_actions, parse_query_args, parse_review_shortcut_actions,
+    shortcut_field_name, shortcut_scope_label, validate_global_shortcut_definition,
+    validate_review_shortcut_definition, validate_shortcut_name,
 };
 use crate::thankyou_filter::{self, ThankYouFeedbackKind, ThankYouFilterRuntimeConfig};
 
@@ -433,6 +433,17 @@ pub enum AgentCommandGlobalAction {
     },
     SelfCheck,
     SystemRepair,
+    /// 查询编号或 QQ 号。`keyword_template` 渲染后按 `<数字> [展开]` 解析；
+    /// `expand_template` 渲染为「展开」/true/1/是 时也会展开。
+    /// `allow_any_sender` 为 false 时，非积木管理员只能查询本人 QQ 的投稿。
+    Query {
+        #[serde(default)]
+        keyword_template: String,
+        #[serde(default)]
+        expand_template: String,
+        #[serde(default)]
+        allow_any_sender: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -693,6 +704,15 @@ fn normalize_agent_command_global_action(
         },
         AgentCommandGlobalAction::Info { review_code } => AgentCommandGlobalAction::Info {
             review_code: review_code.trim().to_string(),
+        },
+        AgentCommandGlobalAction::Query {
+            keyword_template,
+            expand_template,
+            allow_any_sender,
+        } => AgentCommandGlobalAction::Query {
+            keyword_template: keyword_template.trim().to_string(),
+            expand_template: expand_template.trim().to_string(),
+            allow_any_sender: *allow_any_sender,
         },
         AgentCommandGlobalAction::ManualRelogin => AgentCommandGlobalAction::ManualRelogin,
         AgentCommandGlobalAction::AutoRelogin => AgentCommandGlobalAction::AutoRelogin,
@@ -1026,6 +1046,11 @@ fn validate_agent_command_global_action(
         | AgentCommandGlobalAction::Withdraw { review_code }
         | AgentCommandGlobalAction::Info { review_code } => {
             validate_agent_command_required_field(command_name, index, "目标编号", review_code)
+        }
+        AgentCommandGlobalAction::Query {
+            keyword_template, ..
+        } => {
+            validate_agent_command_required_field(command_name, index, "查询内容", keyword_template)
         }
         AgentCommandGlobalAction::BlacklistAdd { sender_id, .. }
         | AgentCommandGlobalAction::BlacklistRemove { sender_id } => {
@@ -3957,6 +3982,24 @@ async fn parse_inbound_event(
                     send_group_text(out_tx, &chat_group_id, &report).await;
                     return None;
                 }
+                AuditCommand::Global(ParsedGlobalAction::Builtin(GlobalAction::Query {
+                    keyword,
+                    expand,
+                })) => {
+                    let report = {
+                        let guard = state.lock().await;
+                        build_query_report(
+                            &guard,
+                            &runtime.group_id,
+                            &keyword,
+                            expand,
+                            QuerySenderScope::Any,
+                            runtime.tz_offset_minutes,
+                        )
+                    };
+                    send_group_query_report(out_tx, &chat_group_id, &report).await;
+                    return None;
+                }
                 AuditCommand::Global(ParsedGlobalAction::Builtin(GlobalAction::Info {
                     review_code,
                 })) => {
@@ -4012,6 +4055,11 @@ async fn parse_inbound_event(
                     }));
                 }
                 AuditCommand::Global(ParsedGlobalAction::Batch(actions)) => {
+                    // 查询步骤只读本地状态，不进入核心批处理；
+                    // 核心批处理遇到不产生事件的步骤会中断，所以必须先拆出查询步骤。
+                    let (query_actions, actions): (Vec<_>, Vec<_>) = actions
+                        .into_iter()
+                        .partition(|action| matches!(action, GlobalAction::Query { .. }));
                     {
                         let mut guard = state.lock().await;
                         for action in &actions {
@@ -4030,6 +4078,26 @@ async fn parse_inbound_event(
                                 }
                             }
                         }
+                    }
+                    for action in &query_actions {
+                        let GlobalAction::Query { keyword, expand } = action else {
+                            continue;
+                        };
+                        let report = {
+                            let guard = state.lock().await;
+                            build_query_report(
+                                &guard,
+                                &runtime.group_id,
+                                keyword,
+                                *expand,
+                                QuerySenderScope::Any,
+                                runtime.tz_offset_minutes,
+                            )
+                        };
+                        send_group_query_report(out_tx, &chat_group_id, &report).await;
+                    }
+                    if actions.is_empty() {
+                        return None;
                     }
                     send_group_text(out_tx, &chat_group_id, "已收到指令").await;
                     return Some(Command::GlobalActionBatch(GlobalActionBatchCommand {
@@ -7508,14 +7576,7 @@ fn build_agent_review_info_text(
         .copied()
         .map(|ts| format_local_datetime(ts, tz_offset_minutes))
         .unwrap_or_else(|| "未知".to_string());
-    let decision = match info.decision {
-        Some(ReviewDecision::Approved) => "已通过",
-        Some(ReviewDecision::Rejected) => "已拒稿",
-        Some(ReviewDecision::Deferred) => "已延后",
-        Some(ReviewDecision::Skipped) => "已跳过",
-        Some(ReviewDecision::Deleted) => "已删除",
-        None => "待审核",
-    };
+    let decision = review_decision_label(info.decision);
     let reviewer = info
         .decided_by
         .as_deref()
@@ -7542,6 +7603,272 @@ fn build_agent_review_info_text(
         format!("摘要: {}", summary),
     ]
     .join("\n"))
+}
+
+const QUERY_SENDER_MIN_DIGITS: usize = 5;
+const QUERY_SENDER_LIST_LIMIT: usize = 50;
+
+/// `查询` 指令中 QQ 投稿段的可见范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuerySenderScope<'a> {
+    /// 可以查询任意 QQ 号（审核群管理员、积木管理员）。
+    Any,
+    /// 只能查询本人 QQ 号（普通私聊用户触发的积木）。
+    SelfOnly(&'a str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryFile {
+    name: String,
+    content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryReport {
+    text: String,
+    file: Option<QueryFile>,
+}
+
+struct QuerySenderPost {
+    review_code: ReviewCode,
+    post_id: PostId,
+    created_at_ms: Option<i64>,
+}
+
+fn review_decision_label(decision: Option<ReviewDecision>) -> &'static str {
+    match decision {
+        Some(ReviewDecision::Approved) => "已通过",
+        Some(ReviewDecision::Rejected) => "已拒稿",
+        Some(ReviewDecision::Deferred) => "已延后",
+        Some(ReviewDecision::Skipped) => "已跳过",
+        Some(ReviewDecision::Deleted) => "已删除",
+        None => "待审核",
+    }
+}
+
+fn query_external_label(state: &NapCatState, post_id: PostId) -> String {
+    state
+        .post_external_code
+        .get(&post_id)
+        .map(|value| format!("#{}", value))
+        .unwrap_or_else(|| "未分配".to_string())
+}
+
+fn build_query_report(
+    state: &NapCatState,
+    group_id: &str,
+    keyword: &str,
+    expand: bool,
+    sender_scope: QuerySenderScope<'_>,
+    tz_offset_minutes: i32,
+) -> QueryReport {
+    let in_group = |review_group: &str| review_group.is_empty() || review_group == group_id;
+    let mut lines = vec![format!("查询 {}", keyword)];
+
+    let internal_line = match keyword
+        .parse::<ReviewCode>()
+        .ok()
+        .and_then(|code| state.review_by_code.get(&code).map(|id| (code, *id)))
+        .and_then(|(code, review_id)| {
+            let info = state.review_info.get(&review_id)?;
+            in_group(&info.group_id).then_some((code, info.post_id))
+        }) {
+        Some((code, post_id)) => format!(
+            "内部编号 #{} → 外部编号 {}",
+            code,
+            query_external_label(state, post_id)
+        ),
+        None => format!("内部编号 #{} → 未找到", keyword),
+    };
+    lines.push(internal_line);
+
+    let mut internal_codes = match keyword.parse::<ExternalCode>() {
+        Ok(external_code) => state
+            .post_external_code
+            .iter()
+            .filter(|(_, code)| **code == external_code)
+            .filter_map(|(post_id, _)| {
+                let review_id = state.post_review_id.get(post_id)?;
+                let info = state.review_info.get(review_id)?;
+                in_group(&info.group_id).then_some(info.review_code)
+            })
+            .collect::<Vec<_>>(),
+        Err(_) => Vec::new(),
+    };
+    internal_codes.sort_unstable();
+    internal_codes.dedup();
+    if internal_codes.is_empty() {
+        lines.push(format!("外部编号 #{} → 未找到", keyword));
+    } else {
+        let labels = internal_codes
+            .iter()
+            .map(|code| format!("#{}", code))
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "外部编号 #{} → 内部编号 {}",
+            keyword,
+            labels.join(" ")
+        ));
+    }
+
+    if keyword.chars().count() < QUERY_SENDER_MIN_DIGITS {
+        if expand {
+            lines.push(format!(
+                "「{}」仅适用于 {} 位及以上的 QQ 号",
+                QUERY_EXPAND_KEYWORD, QUERY_SENDER_MIN_DIGITS
+            ));
+        }
+        return QueryReport {
+            text: lines.join("\n"),
+            file: None,
+        };
+    }
+
+    if let QuerySenderScope::SelfOnly(self_id) = sender_scope {
+        if self_id.trim() != keyword {
+            lines.push(format!("QQ {} 的投稿 → 仅可查询本人 QQ 号", keyword));
+            return QueryReport {
+                text: lines.join("\n"),
+                file: None,
+            };
+        }
+    }
+
+    let mut posts = state
+        .review_info
+        .iter()
+        .filter(|(_, info)| in_group(&info.group_id))
+        .filter_map(|(review_id, info)| {
+            let (_, sender_id) = resolve_review_submitter(state, *review_id)?;
+            (sender_id.trim() == keyword).then(|| QuerySenderPost {
+                review_code: info.review_code,
+                post_id: info.post_id,
+                created_at_ms: state.post_created_at_ms.get(&info.post_id).copied(),
+            })
+        })
+        .collect::<Vec<_>>();
+    // 最近的投稿在前：先按创建时间倒序，缺少时间时按内部编号倒序。
+    posts.sort_unstable_by(|a, b| {
+        (b.created_at_ms, b.review_code).cmp(&(a.created_at_ms, a.review_code))
+    });
+
+    if posts.is_empty() {
+        lines.push(format!("QQ {} 的投稿 → 无", keyword));
+        return QueryReport {
+            text: lines.join("\n"),
+            file: None,
+        };
+    }
+
+    let mapping_lines = lines.clone();
+    let time_label = |post: &QuerySenderPost| {
+        post.created_at_ms
+            .map(|ts| format_local_datetime(ts, tz_offset_minutes))
+            .unwrap_or_else(|| "未知".to_string())
+    };
+    lines.push(format!(
+        "QQ {} 的投稿（共 {} 条，最近的在前）:",
+        keyword,
+        posts.len()
+    ));
+    for post in posts.iter().take(QUERY_SENDER_LIST_LIMIT) {
+        lines.push(format!(
+            "内部编号 #{} / 外部编号 {} / {}",
+            post.review_code,
+            query_external_label(state, post.post_id),
+            time_label(post)
+        ));
+    }
+
+    let file = if expand {
+        let name = format!("查询_{}.txt", keyword);
+        lines.push(format!("完整结果见文件 {}", name));
+        let mut content = mapping_lines;
+        content.push(String::new());
+        content.push(format!(
+            "QQ {} 的全部投稿（共 {} 条，最近的在前）",
+            keyword,
+            posts.len()
+        ));
+        for post in &posts {
+            let decision = state
+                .post_review_id
+                .get(&post.post_id)
+                .and_then(|review_id| state.review_info.get(review_id))
+                .and_then(|info| info.decision);
+            content.push(String::new());
+            content.push(format!("内部编号: #{}", post.review_code));
+            content.push(format!(
+                "外部编号: {}",
+                query_external_label(state, post.post_id)
+            ));
+            content.push(format!("创建时间: {}", time_label(post)));
+            content.push(format!("审核状态: {}", review_decision_label(decision)));
+            content.push(format!(
+                "摘要: {}",
+                build_agent_post_summary(state, post.post_id)
+            ));
+        }
+        Some(QueryFile {
+            name,
+            content: content.join("\n"),
+        })
+    } else {
+        if posts.len() > QUERY_SENDER_LIST_LIMIT {
+            lines.push(format!(
+                "仅显示最近 {} 条；发送「查询 {} {}」获取完整结果文件",
+                QUERY_SENDER_LIST_LIMIT, keyword, QUERY_EXPAND_KEYWORD
+            ));
+        }
+        None
+    };
+
+    QueryReport {
+        text: lines.join("\n"),
+        file,
+    }
+}
+
+async fn send_group_query_report(
+    out_tx: &mpsc::Sender<String>,
+    group_id: &str,
+    report: &QueryReport,
+) {
+    send_group_text(out_tx, group_id, &report.text).await;
+    let Some(file) = &report.file else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "action": "upload_group_file",
+        "params": {
+            "group_id": json_id(group_id),
+            "file": format!("base64://{}", STANDARD.encode(file.content.as_bytes())),
+            "name": file.name,
+            "upload_file": true,
+        }
+    });
+    let _ = out_tx.send(payload.to_string()).await;
+}
+
+async fn send_private_query_report(
+    out_tx: &mpsc::Sender<String>,
+    user_id: &str,
+    report: &QueryReport,
+) {
+    send_private_text(out_tx, user_id, &report.text).await;
+    let Some(file) = &report.file else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "action": "upload_private_file",
+        "params": {
+            "user_id": json_id(user_id),
+            "file": format!("base64://{}", STANDARD.encode(file.content.as_bytes())),
+            "name": file.name,
+            "upload_file": true,
+        }
+    });
+    let _ = out_tx.send(payload.to_string()).await;
 }
 
 #[derive(Debug, Clone)]
@@ -8070,6 +8397,44 @@ fn build_agent_review_action(
     })
 }
 
+/// 积木可以由普通私聊用户触发：积木未打开「任意 QQ」开关时，
+/// 非积木管理员只能查询本人 QQ 的投稿。
+fn agent_query_sender_scope<'a>(
+    action: &AgentCommandGlobalAction,
+    is_admin: bool,
+    user_id: &'a str,
+) -> QuerySenderScope<'a> {
+    let allow_any_sender = matches!(
+        action,
+        AgentCommandGlobalAction::Query {
+            allow_any_sender: true,
+            ..
+        }
+    );
+    if is_admin || allow_any_sender {
+        QuerySenderScope::Any
+    } else {
+        QuerySenderScope::SelfOnly(user_id)
+    }
+}
+
+fn parse_agent_query_action(keyword: &str, expand_flag: &str) -> Result<GlobalAction, String> {
+    let (keyword, expand_in_keyword) = parse_query_args(keyword).ok_or_else(|| {
+        format!(
+            "查询内容必须是「<数字>」或「<数字> {}」：{}",
+            QUERY_EXPAND_KEYWORD,
+            keyword.trim()
+        )
+    })?;
+    let expand_flag = expand_flag.trim();
+    let expand = expand_in_keyword
+        || expand_flag == QUERY_EXPAND_KEYWORD
+        || expand_flag.eq_ignore_ascii_case("true")
+        || expand_flag == "1"
+        || expand_flag == "是";
+    Ok(GlobalAction::Query { keyword, expand })
+}
+
 fn build_agent_global_action(
     action: &AgentCommandGlobalAction,
     context: &AgentCommandTemplateContext,
@@ -8091,6 +8456,14 @@ fn build_agent_global_action(
                 render_agent_command_template(review_code, context).trim(),
             )?,
         },
+        AgentCommandGlobalAction::Query {
+            keyword_template,
+            expand_template,
+            ..
+        } => parse_agent_query_action(
+            &render_agent_command_template(keyword_template, context),
+            &render_agent_command_template(expand_template, context),
+        )?,
         AgentCommandGlobalAction::ManualRelogin => GlobalAction::ManualRelogin,
         AgentCommandGlobalAction::AutoRelogin => GlobalAction::AutoRelogin,
         AgentCommandGlobalAction::PendingList => GlobalAction::PendingList,
@@ -8359,6 +8732,23 @@ async fn execute_agent_global_action(
                 build_selfcheck_report(runtime, &guard)
             };
             send_private_text(out_tx, user_id, &text).await;
+            return Ok(());
+        }
+        GlobalAction::Query { keyword, expand } => {
+            let sender_scope =
+                agent_query_sender_scope(action, is_agent_command_admin(runtime, user_id), user_id);
+            let report = {
+                let guard = state.lock().await;
+                build_query_report(
+                    &guard,
+                    &runtime.group_id,
+                    keyword,
+                    *expand,
+                    sender_scope,
+                    runtime.tz_offset_minutes,
+                )
+            };
+            send_private_query_report(out_tx, user_id, &report).await;
             return Ok(());
         }
         GlobalAction::Info { review_code } => {
@@ -9567,6 +9957,11 @@ const HELP_TEXT: &str = r#"全局指令:
 信息:
 查询该编号的接收者、发送者、所属组、处理后信息
 用法：信息 <review_code>
+
+查询:
+按编号查找：内部编号对应的外部编号、外部编号对应的内部编号；五位及以上数字额外列出该QQ号最近50条投稿
+用法：查询 <编号或QQ号>
+或：查询 <QQ号> 展开（额外发送包含该QQ号全部投稿的txt文件）
 
 手动重新登录:
 扫码登陆QQ空间
@@ -11544,6 +11939,232 @@ mod tests {
                 GlobalAction::PendingList
             )))
         );
+    }
+
+    #[test]
+    fn parse_query_command() {
+        let runtime = test_runtime();
+        let query = |keyword: &str, expand: bool| {
+            Some(AuditCommand::Global(ParsedGlobalAction::Builtin(
+                GlobalAction::Query {
+                    keyword: keyword.to_string(),
+                    expand,
+                },
+            )))
+        };
+        assert_eq!(
+            parse_audit_command("查询 #123", false, &runtime),
+            query("123", false)
+        );
+        assert_eq!(
+            parse_audit_command("查询 12345 展开", false, &runtime),
+            query("12345", true)
+        );
+        assert_eq!(parse_audit_command("查询 abc", false, &runtime), None);
+        assert_eq!(parse_audit_command("查询 123 456", false, &runtime), None);
+    }
+
+    #[test]
+    fn global_shortcut_allows_query_step() {
+        let runtime = NapCatRuntimeConfig {
+            global_shortcuts: Arc::new(std::sync::Mutex::new(HashMap::from([(
+                "查人".to_string(),
+                "查询 {args} 展开 | 发送暂存区".to_string(),
+            )]))),
+            ..test_runtime()
+        };
+        assert_eq!(
+            parse_audit_command("查人 12345", false, &runtime),
+            Some(AuditCommand::Global(ParsedGlobalAction::Batch(vec![
+                GlobalAction::Query {
+                    keyword: "12345".to_string(),
+                    expand: true,
+                },
+                GlobalAction::SendQueueFlush,
+            ])))
+        );
+    }
+
+    #[test]
+    fn agent_query_action_parses_keyword_and_expand_flag() {
+        assert_eq!(
+            parse_agent_query_action("12345 展开", ""),
+            Ok(GlobalAction::Query {
+                keyword: "12345".to_string(),
+                expand: true,
+            })
+        );
+        assert_eq!(
+            parse_agent_query_action("#12345", "true"),
+            Ok(GlobalAction::Query {
+                keyword: "12345".to_string(),
+                expand: true,
+            })
+        );
+        assert_eq!(
+            parse_agent_query_action("12345", ""),
+            Ok(GlobalAction::Query {
+                keyword: "12345".to_string(),
+                expand: false,
+            })
+        );
+        assert!(parse_agent_query_action("", "").is_err());
+        assert!(parse_agent_query_action("abc", "").is_err());
+    }
+
+    #[test]
+    fn agent_query_sender_scope_respects_toggle_and_admin() {
+        let query = |allow_any_sender| AgentCommandGlobalAction::Query {
+            keyword_template: "<command_args>".to_string(),
+            expand_template: String::new(),
+            allow_any_sender,
+        };
+        assert_eq!(
+            agent_query_sender_scope(&query(false), false, "10001"),
+            QuerySenderScope::SelfOnly("10001")
+        );
+        assert_eq!(
+            agent_query_sender_scope(&query(true), false, "10001"),
+            QuerySenderScope::Any
+        );
+        assert_eq!(
+            agent_query_sender_scope(&query(false), true, "10001"),
+            QuerySenderScope::Any
+        );
+        let legacy: AgentCommandGlobalAction =
+            serde_json::from_str(r#"{"action":"query","keyword_template":"<command_args>"}"#)
+                .expect("legacy query json");
+        assert_eq!(legacy, query(false));
+    }
+
+    fn add_query_post(
+        state: &mut NapCatState,
+        n: u128,
+        review_code: ReviewCode,
+        external: Option<ExternalCode>,
+        group_id: &str,
+        sender: &str,
+        created_at_ms: i64,
+    ) {
+        let post_id: PostId = Id128(n);
+        let review_id: ReviewId = Id128(n);
+        state.review_by_code.insert(review_code, review_id);
+        state.review_info.insert(
+            review_id,
+            ReviewInfo {
+                review_code,
+                post_id,
+                group_id: group_id.to_string(),
+                decision: None,
+                decided_by: None,
+                decided_at_ms: None,
+            },
+        );
+        state.post_review_id.insert(post_id, review_id);
+        state.post_created_at_ms.insert(post_id, created_at_ms);
+        if let Some(code) = external {
+            state.post_external_code.insert(post_id, code);
+        }
+        state.review_submitter.insert(review_id, sender.to_string());
+    }
+
+    #[test]
+    fn query_report_resolves_codes_and_sender() {
+        let mut state = NapCatState::default();
+        let group = "g1";
+        add_query_post(&mut state, 1, 12345, Some(7), group, "11111", 1_000);
+        add_query_post(&mut state, 2, 7, Some(12345), group, "12345", 2_000);
+        add_query_post(&mut state, 3, 8, None, group, "12345", 3_000);
+        add_query_post(&mut state, 4, 9, Some(12345), "other", "12345", 4_000);
+
+        let report = build_query_report(&state, group, "12345", false, QuerySenderScope::Any, 0);
+        let text = &report.text;
+        assert!(report.file.is_none());
+        assert!(text.contains("内部编号 #12345 → 外部编号 #7"), "{text}");
+        assert!(text.contains("外部编号 #12345 → 内部编号 #7"), "{text}");
+        assert!(!text.contains("#9"), "{text}");
+        assert!(text.contains("QQ 12345 的投稿（共 2 条"), "{text}");
+        let newer = text.find("内部编号 #8 / 外部编号 未分配").expect(text);
+        let older = text.find("内部编号 #7 / 外部编号 #12345").expect(text);
+        assert!(newer < older, "{text}");
+
+        let short = build_query_report(&state, group, "7", true, QuerySenderScope::Any, 0);
+        assert!(
+            short.text.contains("内部编号 #7 → 外部编号 #12345"),
+            "{}",
+            short.text
+        );
+        assert!(
+            short.text.contains("外部编号 #7 → 内部编号 #12345"),
+            "{}",
+            short.text
+        );
+        assert!(short.text.contains("仅适用于 5 位及以上"), "{}", short.text);
+        assert!(short.file.is_none());
+    }
+
+    #[test]
+    fn query_report_lists_latest_fifty_and_expands_to_file() {
+        let mut state = NapCatState::default();
+        let group = "g1";
+        for n in 1..=60u32 {
+            add_query_post(
+                &mut state,
+                n as u128,
+                n,
+                None,
+                group,
+                "12345",
+                n as i64 * 1_000,
+            );
+        }
+
+        let report = build_query_report(&state, group, "12345", false, QuerySenderScope::Any, 0);
+        assert!(report.file.is_none());
+        assert!(report.text.contains("共 60 条"), "{}", report.text);
+        assert!(report.text.contains("内部编号 #60 /"), "{}", report.text);
+        assert!(report.text.contains("内部编号 #11 /"), "{}", report.text);
+        assert!(!report.text.contains("内部编号 #10 /"), "{}", report.text);
+        assert!(report.text.contains("查询 12345 展开"), "{}", report.text);
+
+        let expanded = build_query_report(&state, group, "12345", true, QuerySenderScope::Any, 0);
+        let file = expanded.file.expect("expand file");
+        assert_eq!(file.name, "查询_12345.txt");
+        assert!(file.content.contains("内部编号: #1\n"), "{}", file.content);
+        assert!(file.content.contains("内部编号: #60\n"), "{}", file.content);
+        assert!(
+            expanded.text.contains("查询_12345.txt"),
+            "{}",
+            expanded.text
+        );
+    }
+
+    #[test]
+    fn query_report_self_only_scope_hides_other_senders() {
+        let mut state = NapCatState::default();
+        add_query_post(&mut state, 1, 1, Some(1), "g1", "12345", 1_000);
+
+        let denied = build_query_report(
+            &state,
+            "g1",
+            "12345",
+            true,
+            QuerySenderScope::SelfOnly("67890"),
+            0,
+        );
+        assert!(denied.text.contains("仅可查询本人"), "{}", denied.text);
+        assert!(denied.file.is_none());
+
+        let allowed = build_query_report(
+            &state,
+            "g1",
+            "12345",
+            true,
+            QuerySenderScope::SelfOnly("12345"),
+            0,
+        );
+        assert!(allowed.text.contains("共 1 条"), "{}", allowed.text);
+        assert!(allowed.file.is_some());
     }
 
     #[tokio::test]

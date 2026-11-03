@@ -172,4 +172,8 @@ pub enum GlobalAction {
     },
     SelfCheck,
     SystemRepair,
+    Query {
+        keyword: String,
+        expand: bool,
+    },
 }

@@ -91,6 +91,7 @@ export type AgentGlobalActionKey =
   | 'shortcut_delete'
   | 'self_check'
   | 'system_repair'
+  | 'query'
 export type AgentCommandBlockOptionValue =
   | AgentCommandBlock['kind']
   | `review:${AgentReviewActionKey}`
@@ -168,6 +169,7 @@ export const AGENT_GLOBAL_ACTION_OPTIONS: Array<SelectOption<AgentGlobalActionKe
   { value: 'recall', label: '召回已处理稿件' },
   { value: 'withdraw', label: '撤回发送中的稿件' },
   { value: 'info', label: '查询稿件信息' },
+  { value: 'query', label: '查询编号/QQ投稿' },
   { value: 'manual_relogin', label: '手动重登提示' },
   { value: 'auto_relogin', label: '自动重登提示' },
   { value: 'pending_list', label: '列出待审核稿件' },
@@ -187,6 +189,11 @@ export const AGENT_GLOBAL_ACTION_OPTIONS: Array<SelectOption<AgentGlobalActionKe
   { value: 'shortcut_delete', label: '删除快捷指令' },
   { value: 'self_check', label: '系统自检' },
   { value: 'system_repair', label: '系统修复提示' },
+]
+export type AgentQuerySenderScope = 'self' | 'any'
+export const AGENT_QUERY_SENDER_SCOPE_OPTIONS: Array<SelectOption<AgentQuerySenderScope>> = [
+  { value: 'self', label: '仅本人 QQ（积木管理员不限）' },
+  { value: 'any', label: '任意 QQ' },
 ]
 export const AGENT_QUEUE_INSERT_POSITION_OPTIONS: Array<SelectOption<AgentCommandQueueInsertPosition>> = [
   { value: 'before', label: '插到目标稿件之前' },
