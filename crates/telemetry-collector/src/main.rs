@@ -1,3 +1,5 @@
+mod storage;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -24,8 +26,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tokio::fs as tokio_fs;
-use tokio::io::AsyncWriteExt;
 use tracing::{error, info, warn};
+
+use crate::storage::{ObjectStorage, StorageConfig};
 
 const SAMPLE_SCHEMA_VERSION: i32 = 1;
 const MAX_UPLOAD_SAMPLES: usize = 2000;
@@ -34,7 +37,7 @@ const DEFAULT_MAX_BODY_MB: usize = 10;
 #[derive(Clone)]
 struct AppState {
     pool: PgPool,
-    object_dir: Arc<PathBuf>,
+    objects: ObjectStorage,
     export_dir: Arc<PathBuf>,
 }
 
@@ -372,10 +375,14 @@ async fn main() {
         }
     };
 
-    if let Err(err) = fs::create_dir_all(&cfg.object_dir) {
-        eprintln!("create object dir failed: {}", err);
-        std::process::exit(2);
-    }
+    let objects = match ObjectStorage::open(&cfg.object_store) {
+        Ok(objects) => objects,
+        Err(err) => {
+            eprintln!("{}", err);
+            std::process::exit(2);
+        }
+    };
+    info!("object store: {}", cfg.object_store.describe());
     if let Err(err) = fs::create_dir_all(&cfg.export_dir) {
         eprintln!("create export dir failed: {}", err);
         std::process::exit(2);
@@ -399,7 +406,7 @@ async fn main() {
 
     let state = AppState {
         pool,
-        object_dir: Arc::new(cfg.object_dir),
+        objects,
         export_dir: Arc::new(cfg.export_dir),
     };
 
@@ -467,7 +474,7 @@ fn init_tracing() {
 struct Config {
     http_addr: String,
     pg_dsn: String,
-    object_dir: PathBuf,
+    object_store: StorageConfig,
     export_dir: PathBuf,
     bootstrap_root_token: String,
     max_body_mb: usize,
@@ -478,9 +485,7 @@ impl Config {
         let http_addr = env::var("COLLECTOR_HTTP_ADDR").unwrap_or_else(|_| "0.0.0.0:10925".into());
         let pg_dsn =
             env::var("COLLECTOR_PG_DSN").map_err(|_| "COLLECTOR_PG_DSN is required".to_string())?;
-        let object_dir = PathBuf::from(
-            env::var("COLLECTOR_OBJECT_DIR").unwrap_or_else(|_| "data/collector/objects".into()),
-        );
+        let object_store = StorageConfig::from_env()?;
         let export_dir = PathBuf::from(
             env::var("COLLECTOR_EXPORT_DIR").unwrap_or_else(|_| "data/collector/exports".into()),
         );
@@ -498,7 +503,7 @@ impl Config {
         Ok(Self {
             http_addr,
             pg_dsn,
-            object_dir,
+            object_store,
             export_dir,
             bootstrap_root_token,
             max_body_mb,
@@ -928,38 +933,24 @@ async fn upload_batch(
             }
         };
         let payload_sha = hash_bytes(&bytes);
-        let path = state
-            .object_dir
-            .join(format!("{}.json", obj.chat_record_hash));
-        if !path.exists() {
-            let tmp = path.with_extension("json.tmp");
-            let mut file = match tokio_fs::File::create(&tmp).await {
-                Ok(file) => file,
-                Err(err) => {
-                    return error_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "INTERNAL",
-                        &format!("create tmp object file failed: {}", err),
-                        req_id,
-                    );
-                }
-            };
-            if let Err(err) = file.write_all(&bytes).await {
+        let object_name = format!("{}.json", obj.chat_record_hash);
+        let exists = match state.objects.exists(&object_name).await {
+            Ok(exists) => exists,
+            Err(err) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                    &format!("check object failed: {}", err),
+                    req_id,
+                );
+            }
+        };
+        if !exists {
+            if let Err(err) = state.objects.put(&object_name, bytes).await {
                 return error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "INTERNAL",
                     &format!("write object failed: {}", err),
-                    req_id,
-                );
-            }
-            if let Err(err) = file.flush().await {
-                warn!("flush object file failed: {}", err);
-            }
-            if let Err(err) = tokio_fs::rename(&tmp, &path).await {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "INTERNAL",
-                    &format!("move object file failed: {}", err),
                     req_id,
                 );
             }
@@ -1609,8 +1600,7 @@ async fn get_chat_object(
     };
 
     let object_path: String = row.get("object_path");
-    let path = state.object_dir.join(&object_path);
-    let bytes = match tokio_fs::read(&path).await {
+    let bytes = match state.objects.get(&object_path).await {
         Ok(v) => v,
         Err(err) => {
             return error_response(
@@ -1786,7 +1776,9 @@ async fn run_export_job(
         }
         let chat_record_hash: String = row.get("chat_record_hash");
         let object_path: String = row.get("object_path");
-        let payload_bytes = tokio_fs::read(state.object_dir.join(object_path))
+        let payload_bytes = state
+            .objects
+            .get(&object_path)
             .await
             .map_err(|err| format!("read chat object for export failed: {}", err))?;
         let object_entry: ChatObjectEntry = serde_json::from_slice(&payload_bytes)

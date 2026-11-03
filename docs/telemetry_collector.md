@@ -19,7 +19,11 @@
 
 - `COLLECTOR_HTTP_ADDR`：监听地址（默认 `0.0.0.0:10925`）
 - `COLLECTOR_PG_DSN`：Postgres 连接串（必填）
-- `COLLECTOR_OBJECT_DIR`：聊天对象目录（默认 `data/collector/objects`）
+- `COLLECTOR_OBJECT_STORE`：聊天对象存储后端，`local`（默认）或 `s3`
+- `COLLECTOR_OBJECT_DIR`：`local` 后端的聊天对象目录（默认 `data/collector/objects`）
+- `COLLECTOR_S3_BUCKET` / `COLLECTOR_S3_ENDPOINT` / `COLLECTOR_S3_REGION` / `COLLECTOR_S3_ACCESS_KEY_ID` / `COLLECTOR_S3_SECRET_ACCESS_KEY`：`s3` 后端必填；兼容阿里云 OSS（例：endpoint `https://oss-cn-hangzhou-internal.aliyuncs.com`，region `oss-cn-hangzhou`）
+- `COLLECTOR_S3_PREFIX`：对象 key 前缀（默认空）；对象 key 为 `<prefix>/<chat_record_hash>.json`
+- `COLLECTOR_S3_VIRTUAL_HOSTED`：是否使用 virtual-hosted 风格（默认 `true`，OSS 必须为 `true`）
 - `COLLECTOR_EXPORT_DIR`：导出目录（默认 `data/collector/exports`）
 - `COLLECTOR_BOOTSTRAP_ROOT_TOKEN`：启动时写入/更新 `root` token（必填，>=16）
 - `COLLECTOR_MAX_BODY_MB`：请求体上限（默认 10）
@@ -212,6 +216,8 @@ docker run --rm --network host \
 ```
 
 ### 6.1 使用 compose（推荐）
+
+`deploy/telemetry-collector/` 提供不含密钥的 compose 模板：密钥写入同目录 `collector.env`（权限 600，参考 `collector.env.example`），二进制复制到同目录后执行 `docker compose up -d --build`。
 
 ```bash
 docker compose -f docker-compose.telemetry.yml up -d --build
