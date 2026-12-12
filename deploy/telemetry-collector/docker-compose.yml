@@ -1,0 +1,42 @@
+# Telemetry collector + Postgres. Secrets live in collector.env (chmod 600), see
+# collector.env.example. Chat objects go to OSS/S3 when COLLECTOR_OBJECT_STORE=s3.
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:14}
+    container_name: oqqwall-telemetry-postgres
+    restart: unless-stopped
+    env_file: collector.env
+    environment:
+      POSTGRES_DB: telemetry
+      POSTGRES_USER: telemetry
+    command: ["postgres", "-c", "shared_buffers=64MB", "-c", "max_connections=20"]
+    volumes:
+      - telemetry_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry -d telemetry"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  collector:
+    build: .
+    image: oqqwall-telemetry-collector:local
+    container_name: oqqwall-telemetry-collector
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file: collector.env
+    environment:
+      COLLECTOR_HTTP_ADDR: 0.0.0.0:10925
+      COLLECTOR_EXPORT_DIR: /app/data/exports
+      COLLECTOR_MAX_BODY_MB: 20
+      RUST_LOG: info
+    ports:
+      - "10925:10925"
+    volumes:
+      - telemetry_collector_data:/app/data
+
+volumes:
+  telemetry_pg_data:
+  telemetry_collector_data:

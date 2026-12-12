@@ -79,6 +79,7 @@ pub fn is_builtin_global_command_name(name: &str) -> bool {
             | "调出"
             | "撤回"
             | "信息"
+            | "查询"
             | "手动重新登录"
             | "自动重新登录"
             | "待处理"
@@ -285,6 +286,9 @@ pub fn parse_builtin_global_action(command: &str, rest: &str) -> Option<GlobalAc
             parse_review_code(rest).map(|review_code| GlobalAction::Withdraw { review_code })
         }
         "信息" => parse_review_code(rest).map(|review_code| GlobalAction::Info { review_code }),
+        "查询" => {
+            parse_query_args(rest).map(|(keyword, expand)| GlobalAction::Query { keyword, expand })
+        }
         "手动重新登录" => Some(GlobalAction::ManualRelogin),
         "自动重新登录" => Some(GlobalAction::AutoRelogin),
         "待处理" => Some(GlobalAction::PendingList),
@@ -323,6 +327,7 @@ fn parse_builtin_global_shortcut_step(step: &str) -> Option<GlobalAction> {
             | GlobalAction::SendInFlightClear
             | GlobalAction::BlacklistRemove { .. }
             | GlobalAction::SetExternalNumber { .. }
+            | GlobalAction::Query { .. }
     )
     .then_some(action)
 }
@@ -410,6 +415,30 @@ fn parse_review_code(text: &str) -> Option<ReviewCode> {
     let token = text.split_whitespace().next()?;
     let trimmed = token.strip_prefix('#').unwrap_or(token);
     trimmed.parse::<ReviewCode>().ok()
+}
+
+pub const QUERY_EXPAND_KEYWORD: &str = "展开";
+
+/// 解析 `查询` 指令参数：`<纯数字> [展开]`，数字可带 `#` 前缀。
+pub fn parse_query_args(text: &str) -> Option<(String, bool)> {
+    let mut tokens = text.split_whitespace();
+    let token = tokens.next()?;
+    let trimmed = token
+        .strip_prefix('#')
+        .or_else(|| token.strip_prefix('＃'))
+        .unwrap_or(token);
+    if trimmed.is_empty() || !trimmed.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let expand = match tokens.next() {
+        None => false,
+        Some(QUERY_EXPAND_KEYWORD) => true,
+        Some(_) => return None,
+    };
+    if tokens.next().is_some() {
+        return None;
+    }
+    Some((trimmed.to_string(), expand))
 }
 
 fn parse_first_token(text: &str) -> Option<String> {
