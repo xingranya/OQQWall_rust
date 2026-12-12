@@ -155,6 +155,15 @@ impl LocalJournal {
         })
     }
 
+    pub fn flush(&mut self) -> InfraResult<()> {
+        if let Some(writer) = self.writer.as_mut() {
+            if writer.pending_bytes > 0 {
+                flush_segment_writer(writer, self.config.sync_on_flush)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn replay<F>(
         &self,
         start: Option<JournalCursor>,
@@ -426,6 +435,12 @@ impl LocalJournal {
     }
 }
 
+impl Drop for LocalJournal {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
 fn parse_segment_index(name: &str) -> Option<u64> {
     let trimmed = name.strip_suffix(SEGMENT_SUFFIX)?;
     trimmed.parse::<u64>().ok()
@@ -532,6 +547,28 @@ mod tests {
         assert_eq!(data.len(), record::HEADER_BYTES + len);
         assert_eq!(body[0], record::FORMAT_VERSION);
         assert_eq!(crc32fast::hash(body), crc);
+
+        std::fs::remove_dir_all(data_dir).ok();
+    }
+
+    #[test]
+    fn flush_persists_buffered_events_before_threshold() {
+        let data_dir = temp_data_dir("explicit-flush");
+        let config = JournalConfig {
+            flush_bytes: 1024 * 1024,
+            flush_interval: Duration::from_secs(3600),
+            sync_on_flush: false,
+            ..JournalConfig::default()
+        };
+        let mut journal = LocalJournal::open_with_config(&data_dir, config).unwrap();
+        journal.append(&envelope(42)).unwrap();
+        journal.flush().unwrap();
+
+        let reader = LocalJournal::open(&data_dir).unwrap();
+        let mut replayed = Vec::new();
+        let outcome = reader.replay(None, |env| replayed.push(env.id.0)).unwrap();
+        assert_eq!(replayed, vec![42]);
+        assert_eq!(outcome.events, 1);
 
         std::fs::remove_dir_all(data_dir).ok();
     }

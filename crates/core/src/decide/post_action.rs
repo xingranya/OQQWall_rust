@@ -1,7 +1,7 @@
 use crate::command::{PostAction, PostActionCommand};
 use crate::decide::builder::build_draft_for_post_with_transforms;
 use crate::draft_transform::validate_transform;
-use crate::event::{DraftEvent, Event, RenderEvent};
+use crate::event::{DraftEvent, Event, RenderEvent, ReviewEvent};
 use crate::state::{PostStage, StateView};
 
 pub fn decide_post_action(state: &StateView, cmd: &PostActionCommand) -> Vec<Event> {
@@ -32,7 +32,15 @@ pub fn decide_post_action(state: &StateView, cmd: &PostActionCommand) -> Vec<Eve
                 return Vec::new();
             };
 
-            vec![
+            // 幂等保护：避免 submission_received 触发器因再次产生 PostDraftCreated 形成死循环。
+            if state.draft_transforms.get(&cmd.post_id).map(Vec::as_slice)
+                == Some(transforms.as_slice())
+                && state.drafts.get(&cmd.post_id) == Some(&draft)
+            {
+                return Vec::new();
+            }
+
+            let mut events = vec![
                 Event::Draft(DraftEvent::DraftTransformsSet {
                     post_id: cmd.post_id,
                     transforms: transforms.clone(),
@@ -53,7 +61,13 @@ pub fn decide_post_action(state: &StateView, cmd: &PostActionCommand) -> Vec<Eve
                     attempt: 1,
                     requested_at_ms: cmd.now_ms,
                 }),
-            ]
+            ];
+            if let Some(review_id) = post.review_id {
+                events.push(Event::Review(ReviewEvent::ReviewRerenderRequested {
+                    review_id,
+                }));
+            }
+            events
         }
     }
 }

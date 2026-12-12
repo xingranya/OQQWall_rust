@@ -114,6 +114,7 @@ export type PostQuerySnapshot = {
   pageSize: number
   onlyError: boolean
   onlyActionable: boolean
+  noiseOnly: boolean
 }
 export type AgentCommandFieldNode = HTMLInputElement | HTMLTextAreaElement
 export type AgentVariableDragPayload = {
@@ -648,6 +649,7 @@ export function buildPostParams({
   pageSize,
   onlyError,
   onlyActionable,
+  noiseOnly,
 }: PostQuerySnapshot) {
   const params = new URLSearchParams()
   if (stage && stage !== '__active__') params.set('stage', stage)
@@ -656,6 +658,7 @@ export function buildPostParams({
   if (groupId) params.set('group_id', groupId)
   if (onlyError) params.set('only_error', 'true')
   if (onlyActionable) params.set('actionable_only', 'true')
+  if (noiseOnly) params.set('noise_only', 'true')
   params.set('sort_by', sortBy)
   params.set('sort_order', sortOrder)
   params.set('cursor', String(page * pageSize))

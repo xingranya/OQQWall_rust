@@ -25,6 +25,7 @@ use connect::spawn_napcat_drivers;
 use engine::Engine;
 use oqqwall_rust::tui::oqqwall_tui;
 use oqqwall_rust_core::Command;
+use oqqwall_rust_infra::InstanceLock;
 use std::env;
 use tokio::time::{Duration, sleep};
 
@@ -47,11 +48,11 @@ async fn main() {
         return;
     }
 
-    println!("OQQWall service starting...");
+    println!("OQQWall service starting... (pid={})", std::process::id());
     let app_config = match load_app_config_with_auto_oobe().await {
         Ok(config) => config,
         Err(err) => {
-            eprintln!("{err}");
+            eprintln!("配置加载失败: {err}");
             std::process::exit(1);
         }
     };
@@ -70,7 +71,20 @@ async fn main() {
         core_config.groups.len()
     );
     let data_dir = env::var("OQQWALL_DATA_DIR").unwrap_or_else(|_| "data".to_string());
-    let (engine, handle) = Engine::new(core_config, &data_dir).expect("failed to init engine");
+    let _instance_lock = match InstanceLock::acquire(&data_dir) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("启动中止: {}", err);
+            std::process::exit(1);
+        }
+    };
+    let (engine, handle) = match Engine::new(core_config, &data_dir) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("引擎初始化失败: {}", err);
+            std::process::exit(1);
+        }
+    };
     debug_log!("engine created: data_dir={}", data_dir);
     match blob_gc::sweep_orphan_blobs(&handle, &data_dir, app_config.auto_gc_orphan_blobs) {
         Ok(removed) if removed > 0 => {
@@ -85,8 +99,20 @@ async fn main() {
     let _telemetry =
         telemetry::spawn_submission_telemetry(&handle, &app_config.telemetry, &data_dir);
     debug_log!("status logger spawned");
-    web_api::spawn_web_api(&handle, &app_config);
-    webview::spawn_webview(&handle, &app_config);
+    let web_api_addr = match web_api::spawn_web_api(&handle, &app_config).await {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("启动失败: {}", err);
+            std::process::exit(1);
+        }
+    };
+    let webview_addr = match webview::spawn_webview(&handle, &app_config).await {
+        Ok(addr) => addr,
+        Err(err) => {
+            eprintln!("启动失败: {}", err);
+            std::process::exit(1);
+        }
+    };
     debug_log!(
         "web services init: api_enabled={} api_port={} webview_enabled={} webview_host={} webview_port={}",
         app_config.web_api_enabled,
@@ -95,15 +121,33 @@ async fn main() {
         app_config.webview_host,
         app_config.webview_port
     );
-    if let Err(err) = spawn_napcat_drivers(&handle, &app_config) {
-        eprintln!("startup failed: {}", err);
-        std::process::exit(1);
-    }
+    let napcat_endpoints = match spawn_napcat_drivers(&handle, &app_config).await {
+        Ok(endpoints) => endpoints,
+        Err(err) => {
+            eprintln!("启动失败: {}", err);
+            std::process::exit(1);
+        }
+    };
     debug_log!("drivers spawned");
+
+    println!(
+        "OQQWall service ready: groups={} data_dir={}",
+        app_config.groups.len(),
+        data_dir
+    );
+    if let Some(addr) = webview_addr {
+        println!("  WebView:   http://{}/ (health: /api/health)", addr);
+    }
+    if let Some(addr) = web_api_addr {
+        println!("  Web API:   http://{}/", addr);
+    }
+    for endpoint in &napcat_endpoints {
+        println!("  NapCat WS: ws://{}/<account_id>", endpoint);
+    }
 
     let cmd_tx = handle.cmd_tx.clone();
     let tz_offset_minutes = app_config.tz_offset_minutes;
-    tokio::spawn(async move {
+    let tick_handle = tokio::spawn(async move {
         debug_log!("tick loop started");
         loop {
             let now_ms = now_ms();
@@ -120,8 +164,35 @@ async fn main() {
     });
 
     debug_log!("engine run loop starting");
-    engine.run().await;
+    engine.run_until_shutdown(wait_for_shutdown_signal()).await;
+    tick_handle.abort();
+    println!("OQQWall service stopped cleanly.");
     debug_log!("engine run loop exited");
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(sig) => Some(sig),
+                Err(_) => None,
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(sig) = sigterm.as_mut() {
+                    let _ = sig.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn now_ms() -> i64 {

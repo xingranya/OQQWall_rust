@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -106,44 +107,90 @@ impl Engine {
         Ok((engine, handle))
     }
 
-    pub async fn run(mut self) {
+    #[allow(dead_code)]
+    pub async fn run(self) {
+        self.run_until_shutdown(std::future::pending::<()>()).await;
+    }
+
+    pub async fn run_until_shutdown<F>(mut self, shutdown: F)
+    where
+        F: Future<Output = ()>,
+    {
         debug_log!("engine loop started");
-        while let Some(cmd) = self.cmd_rx.recv().await {
-            if !matches!(cmd, Command::Tick(_)) {
-                debug_log!("engine cmd: {:?}", cmd);
-            }
-            let events = decide(&self.state, &cmd, &self.config);
-            if !events.is_empty() {
-                debug_log!("engine produced {} event(s)", events.len());
-                for _event in &events {
-                    debug_log!("engine event: {:?}", _event);
-                }
-            }
-            for event in events {
-                let env = self.envelope(event);
-                let cursor = match self.journal.append(&env) {
-                    Ok(cursor) => cursor,
-                    Err(_err) => {
-                        debug_log!("journal append failed: {}", _err);
-                        return;
+        tokio::pin!(shutdown);
+        loop {
+            let cmd = tokio::select! {
+                _ = &mut shutdown => {
+                    println!("收到退出信号，正在刷盘并保存最终快照...");
+                    self.cmd_rx.close();
+                    while let Some(pending_cmd) = self.cmd_rx.recv().await {
+                        if !self.process_command(pending_cmd) {
+                            break;
+                        }
                     }
-                };
-                self.last_cursor = cursor;
-                self.events_since_snapshot = self.events_since_snapshot.saturating_add(1);
-                self.state = self.state.reduce(&env);
-                {
-                    if let Ok(mut guard) = self.shared_state.write() {
-                        *guard = self.state.clone();
-                    }
+                    break;
                 }
-                let send_result = self.bus.send(env);
-                if send_result.is_err() {
-                    debug_log!("engine event bus send failed");
-                }
-                self.maybe_snapshot();
+                maybe_cmd = self.cmd_rx.recv() => match maybe_cmd {
+                    Some(cmd) => cmd,
+                    None => break,
+                },
+            };
+            if !self.process_command(cmd) {
+                break;
             }
         }
+        self.shutdown_flush();
         debug_log!("engine loop ended");
+    }
+
+    fn process_command(&mut self, cmd: Command) -> bool {
+        if !matches!(cmd, Command::Tick(_)) {
+            debug_log!("engine cmd: {:?}", cmd);
+        }
+        let events = decide(&self.state, &cmd, &self.config);
+        if !events.is_empty() {
+            debug_log!("engine produced {} event(s)", events.len());
+            for _event in &events {
+                debug_log!("engine event: {:?}", _event);
+            }
+        }
+        for event in events {
+            let env = self.envelope(event);
+            let cursor = match self.journal.append(&env) {
+                Ok(cursor) => cursor,
+                Err(err) => {
+                    eprintln!(
+                        "致命错误：journal 写入失败，服务停止以保护数据一致性: {}",
+                        err
+                    );
+                    debug_log!("journal append failed: {}", err);
+                    return false;
+                }
+            };
+            self.last_cursor = cursor;
+            self.events_since_snapshot = self.events_since_snapshot.saturating_add(1);
+            self.state = self.state.reduce(&env);
+            {
+                if let Ok(mut guard) = self.shared_state.write() {
+                    *guard = self.state.clone();
+                }
+            }
+            let send_result = self.bus.send(env);
+            if send_result.is_err() {
+                debug_log!("engine event bus send failed");
+            }
+            self.maybe_snapshot();
+        }
+        true
+    }
+
+    fn shutdown_flush(&mut self) {
+        if let Err(err) = self.journal.flush() {
+            eprintln!("警告：退出时 journal 刷盘失败: {}", err);
+        }
+        if self.events_since_snapshot > 0 {
+            self.write_snapshot(now_ms());
+        }
     }
 
     fn restore_state(
@@ -217,12 +264,16 @@ impl Engine {
             );
         }
 
-        if let Some(_corruption) = &outcome.corruption {
+        if let Some(corruption) = &outcome.corruption {
+            eprintln!(
+                "警告：检测到 journal 尾部损坏（segment={} offset={} reason={}），已自动截断修复",
+                corruption.segment, corruption.offset, corruption.reason
+            );
             debug_log!(
                 "journal corruption at segment {} offset {}: {}",
-                _corruption.segment,
-                _corruption.offset,
-                _corruption.reason
+                corruption.segment,
+                corruption.offset,
+                corruption.reason
             );
             journal
                 .truncate_tail(outcome.last_cursor)
@@ -277,8 +328,9 @@ impl Engine {
                 self.events_since_snapshot = 0;
                 debug_log!("snapshot saved: ts_ms={}", now);
             }
-            Err(_err) => {
-                debug_log!("snapshot write failed: {}", _err);
+            Err(err) => {
+                eprintln!("警告：snapshot 写入失败: {}", err);
+                debug_log!("snapshot write failed: {}", err);
             }
         }
     }

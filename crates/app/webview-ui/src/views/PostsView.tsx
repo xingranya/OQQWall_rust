@@ -178,6 +178,7 @@ export function PostsView({
   const [pageSize, setPageSize] = useState(50)
   const [onlyError, setOnlyError] = useState(false)
   const [onlyActionable, setOnlyActionable] = useState(false)
+  const [noiseOnly, setNoiseOnly] = useState(false)
   const [autoRefresh, setAutoRefresh] = useState(true)
   const [selected, setSelected] = useState<string[]>([])
   const [selectAllTotal, setSelectAllTotal] = useState<number | null>(null)
@@ -221,13 +222,13 @@ export function PostsView({
 
   useEffect(() => {
     loadPosts()
-  }, [stage, groupId, sortBy, sortOrder, page, pageSize, onlyError, onlyActionable])
+  }, [stage, groupId, sortBy, sortOrder, page, pageSize, onlyError, onlyActionable, noiseOnly])
 
   useEffect(() => {
     if (!autoRefresh) return
     const id = window.setInterval(() => loadPosts(), 30000)
     return () => window.clearInterval(id)
-  }, [autoRefresh, stage, groupId, sortBy, sortOrder, page, pageSize, keyword, onlyError, onlyActionable])
+  }, [autoRefresh, stage, groupId, sortBy, sortOrder, page, pageSize, keyword, onlyError, onlyActionable, noiseOnly])
 
   function currentQuery(overrides: Partial<PostQuerySnapshot> = {}): PostQuerySnapshot {
     return {
@@ -240,6 +241,7 @@ export function PostsView({
       pageSize,
       onlyError,
       onlyActionable,
+      noiseOnly,
       ...overrides,
     }
   }
@@ -289,6 +291,7 @@ export function PostsView({
       page: 0,
       onlyError: false,
       onlyActionable: false,
+      noiseOnly: false,
     }
     setStage(initialStage)
     setKeyword('')
@@ -297,6 +300,7 @@ export function PostsView({
     setSortOrder('desc')
     setOnlyError(false)
     setOnlyActionable(false)
+    setNoiseOnly(false)
     setPage(0)
     setSelected([])
     setSelectAllTotal(null)
@@ -351,6 +355,22 @@ export function PostsView({
   async function refreshDetail() {
     if (!detail) return
     await openDetail(detail.post_id)
+  }
+
+  async function runPostGlobalAction(postId: string, kind: 'withdraw' | 'recall') {
+    const label = kind === 'withdraw' ? '撤回空间说说' : '撤销审核并退回待审'
+    if (!window.confirm(`确定要对该稿件执行「${label}」吗？此操作将立即提交。`)) return
+    setActionLoading(true)
+    try {
+      await api(`/api/posts/${postId}/${kind}`, { method: 'POST' })
+      notify('success', `已提交：${label}`)
+      await loadPosts()
+      await openDetail(postId)
+    } catch (error) {
+      notify('error', (error as Error).message)
+    } finally {
+      setActionLoading(false)
+    }
   }
 
   async function runAction(reviewId: string, action: string, textOverride?: string) {
@@ -495,6 +515,17 @@ export function PostsView({
             <div className="filter-row">
               {allowOnlyActionable ? <Checkbox isSelected={onlyActionable} onChange={setOnlyActionable}>仅可操作</Checkbox> : null}
               {allowOnlyError ? <Checkbox isSelected={onlyError} onChange={setOnlyError}>仅异常</Checkbox> : null}
+              {mode === 'review' ? (
+                <Checkbox
+                  isSelected={noiseOnly}
+                  onChange={(checked) => {
+                    setNoiseOnly(checked)
+                    setPage(0)
+                  }}
+                >
+                  仅疑似无效/短消息
+                </Checkbox>
+              ) : null}
             </div>
           </Card.Content>
         </Card>
@@ -667,6 +698,8 @@ export function PostsView({
               onTextChange={setActionText}
               onDelayChange={setActionDelay}
               onAction={(action) => detail?.review_id && runAction(detail.review_id, action)}
+              onRecallPost={() => detail && runPostGlobalAction(detail.post_id, 'recall')}
+              onWithdrawPost={() => detail && runPostGlobalAction(detail.post_id, 'withdraw')}
               onPrev={() => detailIndex > 0 && openDetail(visiblePosts[detailIndex - 1].post_id)}
               onNext={() =>
                 detailIndex >= 0 &&
@@ -693,6 +726,8 @@ export function PostsView({
           onTextChange={setActionText}
           onDelayChange={setActionDelay}
           onAction={(action) => detail?.review_id && runAction(detail.review_id, action)}
+          onRecallPost={() => detail && runPostGlobalAction(detail.post_id, 'recall')}
+          onWithdrawPost={() => detail && runPostGlobalAction(detail.post_id, 'withdraw')}
           onPrev={() => detailIndex > 0 && openDetail(visiblePosts[detailIndex - 1].post_id)}
           onNext={() =>
             detailIndex >= 0 &&
@@ -1115,6 +1150,8 @@ type DetailContentProps = {
   onTextChange: (value: string) => void
   onDelayChange: (value: number) => void
   onAction: (action: string) => void
+  onRecallPost: () => void
+  onWithdrawPost: () => void
   onPrev: () => void
   onNext: () => void
 }
@@ -1160,6 +1197,8 @@ function DetailContent({
   onTextChange,
   onDelayChange,
   onAction,
+  onRecallPost,
+  onWithdrawPost,
   onPrev,
   onNext,
 }: DetailContentProps) {
@@ -1196,6 +1235,17 @@ function DetailContent({
           <RefreshCcw size={16} />
           刷新
         </Button>
+        {detail.review_id && detail.stage !== 'review_pending' && (
+          <Button size="sm" variant="secondary" isDisabled={actionLoading} onClick={onRecallPost}>
+            撤销审核
+          </Button>
+        )}
+        {detail.external_code !== null &&
+          (detail.stage === 'sent' || detail.stage === 'scheduled' || detail.stage === 'sending') && (
+            <Button size="sm" variant="danger" isDisabled={actionLoading} onClick={onWithdrawPost}>
+              撤回说说
+            </Button>
+          )}
       </div>
 
       <div className="detail-meta">
@@ -1320,6 +1370,8 @@ function DetailDrawer({
   onTextChange,
   onDelayChange,
   onAction,
+  onRecallPost,
+  onWithdrawPost,
   onPrev,
   onNext,
 }: DetailContentProps & { onClose: () => void }) {
@@ -1356,6 +1408,8 @@ function DetailDrawer({
                 onTextChange={onTextChange}
                 onDelayChange={onDelayChange}
                 onAction={onAction}
+                onRecallPost={onRecallPost}
+                onWithdrawPost={onWithdrawPost}
                 onPrev={onPrev}
                 onNext={onNext}
               />

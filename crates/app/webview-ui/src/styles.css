@@ -3139,3 +3139,225 @@ a {
     transition: none;
   }
 }
+
+/* Render Style Studio & Local Noise Filter */
+.render-studio-card,
+.noise-filter-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.render-studio-head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.render-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.render-preset-chip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(255, 255, 255, 0.65);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.render-preset-chip:hover {
+  border-color: rgba(79, 110, 247, 0.55);
+  transform: translateY(-1px);
+}
+
+.render-preset-chip.active {
+  border-color: #4f6ef7;
+  box-shadow: 0 0 0 2px rgba(79, 110, 247, 0.18);
+  background: rgba(79, 110, 247, 0.06);
+}
+
+.render-preset-swatch {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1.5px solid transparent;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+}
+
+.render-preset-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+}
+
+.render-preset-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.render-preset-meta strong {
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.render-preset-meta small {
+  font-size: 11px;
+  opacity: 0.72;
+  line-height: 1.25;
+}
+
+.render-studio-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(260px, 0.95fr);
+  gap: 18px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .render-studio-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.render-studio-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.render-control-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 12px;
+}
+
+.render-color-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+  gap: 10px;
+}
+
+.render-color-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.render-color-inputs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.render-color-picker {
+  width: 34px;
+  height: 34px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.render-toggle-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.render-studio-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.render-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.render-preview-stage {
+  position: relative;
+  min-height: 240px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  overflow: hidden;
+  background: repeating-conic-gradient(rgba(148, 163, 184, 0.12) 0% 25%, transparent 0% 50%) 50% / 16px 16px;
+  padding: 10px;
+}
+
+.render-preview-img {
+  width: 100%;
+  max-width: 360px;
+  height: auto;
+  border-radius: 10px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
+}
+
+.render-preview-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: rgba(15, 23, 42, 0.72);
+  color: #fff;
+}
+
+.render-preview-inputs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.noise-keyword-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.noise-keyword-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.noise-keyword-remove {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.noise-keyword-remove:hover {
+  opacity: 1;
+}

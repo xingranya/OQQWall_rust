@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -59,9 +59,35 @@ impl Default for MediaFetcherRuntimeConfig {
     }
 }
 
+const MAX_INGRESS_CACHE_ENTRIES: usize = 4096;
+
 #[derive(Default)]
 struct MediaFetchState {
     ingress_messages: HashMap<IngressId, IngressMessage>,
+    ingress_order: VecDeque<IngressId>,
+}
+
+impl MediaFetchState {
+    fn insert_ingress(&mut self, ingress_id: IngressId, message: IngressMessage) {
+        if self.ingress_messages.insert(ingress_id, message).is_some() {
+            self.ingress_order
+                .retain(|existing| *existing != ingress_id);
+        }
+        self.ingress_order.push_back(ingress_id);
+        while self.ingress_messages.len() > MAX_INGRESS_CACHE_ENTRIES {
+            let Some(oldest) = self.ingress_order.pop_front() else {
+                self.ingress_messages.clear();
+                break;
+            };
+            self.ingress_messages.remove(&oldest);
+        }
+    }
+
+    fn remove_ingress(&mut self, ingress_id: &IngressId) {
+        if self.ingress_messages.remove(ingress_id).is_some() {
+            self.ingress_order.retain(|existing| existing != ingress_id);
+        }
+    }
 }
 
 pub fn spawn_media_fetcher(
@@ -101,7 +127,7 @@ pub fn spawn_media_fetcher(
                     ..
                 }) => {
                     let mut guard = state.lock().await;
-                    guard.ingress_messages.insert(ingress_id, message);
+                    guard.insert_ingress(ingress_id, message);
                     let user_id = user_id.clone();
                     if avatar_cache::start_fetch(&user_id).is_some() {
                         let client = client.clone();
@@ -112,11 +138,11 @@ pub fn spawn_media_fetcher(
                 }
                 Event::Ingress(IngressEvent::MessageIgnored { ingress_id, .. }) => {
                     let mut guard = state.lock().await;
-                    guard.ingress_messages.remove(&ingress_id);
+                    guard.remove_ingress(&ingress_id);
                 }
                 Event::Ingress(IngressEvent::MessageRecalled { ingress_id, .. }) => {
                     let mut guard = state.lock().await;
-                    guard.ingress_messages.remove(&ingress_id);
+                    guard.remove_ingress(&ingress_id);
                 }
                 Event::Media(MediaEvent::MediaFetchRequested {
                     ingress_id,

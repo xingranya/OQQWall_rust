@@ -6,10 +6,11 @@ use std::path::PathBuf;
 
 use oqqwall_rust_core::{CoreConfig, GroupConfig};
 use oqqwall_rust_drivers::napcat::{
-    AgentCommandConfig, NapCatConfig, SendSuccessReplyConfig, TagValueMappingEntry,
-    TagValueMappingGroup, UserNotificationSettings, UserNotificationTemplate,
+    AgentCommandConfig, NapCatConfig, NoiseFilterConfig, SendSuccessReplyConfig,
+    TagValueMappingEntry, TagValueMappingGroup, UserNotificationSettings, UserNotificationTemplate,
     normalize_agent_command_config, validate_agent_command_config, validate_agent_command_name,
 };
+use oqqwall_rust_drivers::render_style::RenderStyleConfig;
 use oqqwall_rust_drivers::shortcut::{
     is_builtin_review_command_name, validate_global_shortcut_definition,
     validate_review_shortcut_definition, validate_shortcut_name,
@@ -54,6 +55,8 @@ pub struct AppGroupConfig {
     pub user_notifications: UserNotificationSettings,
     pub individual_image_in_posts: bool,
     pub watermark_text: Option<String>,
+    pub render_style: RenderStyleConfig,
+    pub noise_filter: NoiseFilterConfig,
     pub submission_session_enabled: bool,
     pub submission_session_required: bool,
     pub submission_session_merge_text_to_first_message: bool,
@@ -294,6 +297,15 @@ impl AppConfig {
             let individual_image_in_posts =
                 parse_bool(group_value.get("individual_image_in_posts")).unwrap_or(true);
             let watermark_text = nonempty(parse_string(group_value.get("watermark_text")));
+            let render_style = group_value
+                .get("render_style")
+                .and_then(|v| serde_json::from_value::<RenderStyleConfig>(v.clone()).ok())
+                .map(|style| style.normalized())
+                .unwrap_or_default();
+            let noise_filter = group_value
+                .get("noise_filter")
+                .and_then(|v| serde_json::from_value::<NoiseFilterConfig>(v.clone()).ok())
+                .unwrap_or_default();
             let submission_session_enabled =
                 parse_bool(group_value.get("submission_session_enabled")).unwrap_or(true);
             let submission_session_required =
@@ -340,6 +352,8 @@ impl AppConfig {
                 user_notifications,
                 individual_image_in_posts,
                 watermark_text,
+                render_style,
+                noise_filter,
                 submission_session_enabled,
                 submission_session_required,
                 submission_session_merge_text_to_first_message,
@@ -378,6 +392,8 @@ impl AppConfig {
                 user_notifications: UserNotificationSettings::default(),
                 individual_image_in_posts: true,
                 watermark_text: None,
+                render_style: RenderStyleConfig::default(),
+                noise_filter: NoiseFilterConfig::default(),
                 submission_session_enabled: true,
                 submission_session_required: false,
                 submission_session_merge_text_to_first_message: false,

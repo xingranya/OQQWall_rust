@@ -1,11 +1,13 @@
 pub mod debug_log;
 pub mod journal;
+pub mod lock;
 mod record;
 pub mod snapshot;
 
 use std::fmt;
 
 pub use journal::{JournalCorruption, JournalCursor, LocalJournal, ReplayOutcome};
+pub use lock::InstanceLock;
 pub use snapshot::{LoadedSnapshot, Snapshot, SnapshotStore};
 
 #[derive(Debug)]

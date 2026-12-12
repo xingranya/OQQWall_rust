@@ -1,10 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::media_fetcher::{PrefetchedMedia, prefetch_attachment_blob};
 use crate::renderer::{
@@ -65,6 +66,11 @@ use crate::shortcut::{
     validate_review_shortcut_definition, validate_shortcut_name,
 };
 use crate::thankyou_filter::{self, ThankYouFeedbackKind, ThankYouFilterRuntimeConfig};
+use crate::unread_sync::{
+    UNREAD_SYNC_HISTORY_COUNT, UNREAD_SYNC_RECENT_CONTACT_COUNT, UnreadSyncStore,
+    extract_recent_private_contacts, private_message_key, select_missed_private_messages,
+    user_watermark_key,
+};
 
 #[cfg(debug_assertions)]
 macro_rules! debug_log {
@@ -1126,16 +1132,30 @@ const FRIEND_APPROVE_DELAY_MAX_SEC: u64 = 240;
 const FRIEND_NOTIFY_DELAY_SEC: u64 = 30;
 const FRIEND_REQUEST_ID_MAX_LEN: usize = 20;
 const PENDING_SUBMISSION_RECALL_TTL_MS: i64 = 10 * 60 * 1000;
+const SUBMISSION_SESSION_IDLE_TTL_MS: i64 = 2 * 60 * 60 * 1000;
+const WS_HEARTBEAT_INTERVAL_SEC: u64 = 30;
+const WS_IDLE_TIMEOUT_MS: i64 = 120 * 1000;
 const SUBMISSION_MESSAGE_LOOKUP_TIMEOUT_SEC: u64 = 5;
 const SUBMISSION_RECALL_PROBE_FIRST_DELAY_SEC: u64 = 3;
 const SUBMISSION_RECALL_PROBE_CONFIRM_DELAY_SEC: u64 = 3;
 const FRIEND_SUPPRESS_REMOVE_CHARS: &str =
     r#"　“”‘’《》〈〉【】。，：；？！（）、「」『』—［］＂＇"'`~!@#$%^&*()_+-={}[]|:;<>?,./"#;
+static DRIVER_STARTED_AT: OnceLock<Instant> = OnceLock::new();
+static NEXT_WS_SESSION_GEN: AtomicU64 = AtomicU64::new(1);
 static STARTUP_NOTICE_SENT: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
 static WS_SESSIONS: OnceLock<std::sync::Mutex<HashMap<String, NapCatWsSession>>> = OnceLock::new();
 static GROUP_ACCOUNTS: OnceLock<std::sync::Mutex<HashMap<String, Vec<String>>>> = OnceLock::new();
 static GROUP_USER_NOTIFICATION_SETTINGS: OnceLock<
     std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<UserNotificationSettings>>>>,
+> = OnceLock::new();
+static GROUP_QUICK_REPLIES: OnceLock<
+    std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<HashMap<String, String>>>>>,
+> = OnceLock::new();
+static GROUP_REVIEW_SHORTCUTS: OnceLock<
+    std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<HashMap<String, String>>>>>,
+> = OnceLock::new();
+static GROUP_GLOBAL_SHORTCUTS: OnceLock<
+    std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<HashMap<String, String>>>>>,
 > = OnceLock::new();
 static GROUP_AGENT_COMMANDS: OnceLock<
     std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<HashMap<String, AgentCommandConfig>>>>>,
@@ -1143,6 +1163,200 @@ static GROUP_AGENT_COMMANDS: OnceLock<
 static GROUP_AGENT_COMMAND_ADMINS: OnceLock<
     std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<Vec<String>>>>>,
 > = OnceLock::new();
+static GROUP_NOISE_FILTERS: OnceLock<std::sync::Mutex<HashMap<String, NoiseFilterConfig>>> =
+    OnceLock::new();
+
+/// 本地轻量无用消息拦截配置，拦截纯致谢/寒暄/纯表情包/纯卡片进入审核队列。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NoiseFilterConfig {
+    pub enabled: bool,
+    pub ignore_sticker_only: bool,
+    pub ignore_json_card_only: bool,
+    pub ignore_keywords: Vec<String>,
+    pub reply_hint: String,
+}
+
+impl Default for NoiseFilterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            ignore_sticker_only: true,
+            ignore_json_card_only: true,
+            ignore_keywords: default_noise_filter_keywords(),
+            reply_hint: String::new(),
+        }
+    }
+}
+
+pub fn default_noise_filter_keywords() -> Vec<String> {
+    [
+        "谢谢",
+        "谢谢你",
+        "谢谢墙",
+        "谢谢墙墙",
+        "感谢",
+        "感谢墙墙",
+        "好滴",
+        "好的",
+        "好哒",
+        "收到",
+        "ok",
+        "你好",
+        "您好",
+        "在吗",
+        "在么",
+        "投稿",
+        "墙墙投稿",
+        "墙投稿",
+        "投个稿",
+        "不投稿",
+        "不发了",
+        "发错了",
+        "不用了",
+        "撤稿",
+        "麻烦撤稿",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+fn group_noise_filters() -> &'static std::sync::Mutex<HashMap<String, NoiseFilterConfig>> {
+    GROUP_NOISE_FILTERS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn update_group_noise_filter(group_id: &str, config: NoiseFilterConfig) {
+    let mut guard = group_noise_filters()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.insert(group_id.to_string(), config);
+}
+
+fn current_group_noise_filter(group_id: &str) -> NoiseFilterConfig {
+    group_noise_filters()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .get(group_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn normalize_noise_text(raw: &str) -> String {
+    // 剥离 [[face:...]] 标记，以及常见空白/中英文标点/颜文字装饰字符。
+    let mut stripped = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("[[") {
+        stripped.push_str(&rest[..start]);
+        if let Some(end) = rest[start..].find("]]") {
+            rest = &rest[start + end + 2..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    stripped.push_str(rest);
+    stripped
+        .chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !ch.is_ascii_punctuation()
+                && !FRIEND_SUPPRESS_REMOVE_CHARS.contains(*ch)
+                && !matches!(
+                    *ch,
+                    '╰' | '╯'
+                        | '╭'
+                        | '╮'
+                        | '︶'
+                        | '▽'
+                        | 'ω'
+                        | 'ˊ'
+                        | 'ˋ'
+                        | '´'
+                        | '`'
+                        | '・'
+                        | '·'
+                )
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn should_ignore_as_noise(
+    filter: &NoiseFilterConfig,
+    text: &str,
+    attachments: &[IngressAttachment],
+) -> Option<&'static str> {
+    if !filter.enabled {
+        return None;
+    }
+    let trimmed = text.trim();
+    if filter.ignore_sticker_only
+        && trimmed.is_empty()
+        && !attachments.is_empty()
+        && attachments.iter().all(|att| att.kind == MediaKind::Sticker)
+    {
+        return Some("sticker_only");
+    }
+    if filter.ignore_json_card_only
+        && attachments.is_empty()
+        && trimmed.starts_with("[[json:")
+        && trimmed.ends_with("]]")
+        && trimmed.matches("[[").count() == 1
+    {
+        return Some("json_card_only");
+    }
+    if !attachments.is_empty() {
+        return None;
+    }
+    let normalized = normalize_noise_text(trimmed);
+    if normalized.is_empty() {
+        return None;
+    }
+    for keyword in &filter.ignore_keywords {
+        let key_norm = normalize_noise_text(keyword);
+        if !key_norm.is_empty() && normalized == key_norm {
+            return Some("keyword_match");
+        }
+    }
+    None
+}
+
+fn prune_expired_submission_sessions(
+    state: &mut NapCatState,
+    account_id: &str,
+    now_ms: i64,
+) -> Vec<String> {
+    let expired_users = state
+        .submission_sessions
+        .iter()
+        .filter_map(|(uid, session)| {
+            let last_ms = state
+                .submission_session_last_activity
+                .get(uid)
+                .copied()
+                .unwrap_or(session.started_at_ms);
+            if now_ms.saturating_sub(last_ms) >= SUBMISSION_SESSION_IDLE_TTL_MS {
+                Some(uid.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    for uid in &expired_users {
+        state.submission_session_last_activity.remove(uid);
+        if let Some(session) = state.submission_sessions.remove(uid) {
+            clear_submission_prefetch_for_session(state, account_id, uid, &session);
+        }
+    }
+    expired_users
+}
+
+fn touch_submission_session(state: &mut NapCatState, user_id: &str, now_ms: i64) {
+    state
+        .submission_session_last_activity
+        .insert(user_id.to_string(), now_ms);
+}
 static AGENT_WEBHOOK_CLIENT: OnceLock<Client> = OnceLock::new();
 static THANK_YOU_HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
@@ -1293,8 +1507,13 @@ struct NapCatState {
     friend_req_cache: HashMap<String, i64>,
     friend_suppression: HashMap<String, Vec<SuppressionEntry>>,
     submission_sessions: HashMap<String, SubmissionSession>,
+    submission_session_last_activity: HashMap<String, i64>,
     pending_submission_recalls: HashMap<String, i64>,
     submitted_message_ingress: HashMap<String, IngressId>,
+    known_ingress_ids: HashSet<IngressId>,
+    user_last_ingress_ms: HashMap<String, i64>,
+    seen_private_messages: VecDeque<String>,
+    seen_private_message_set: HashSet<String>,
     submission_prefetch: HashMap<String, PrefetchedMedia>,
     submission_prefetch_inflight: HashSet<String>,
     thank_you_feedback: HashMap<String, ThankYouFeedbackRecord>,
@@ -1304,8 +1523,14 @@ struct NapCatState {
 
 #[derive(Clone)]
 struct NapCatWsSession {
+    generation: u64,
     out_tx: mpsc::Sender<String>,
     state: Arc<Mutex<NapCatState>>,
+}
+
+struct ActiveWsConnection {
+    generation: u64,
+    cancel_tx: Option<oneshot::Sender<()>>,
 }
 
 fn load_state_view_cached() -> StateView {
@@ -1354,6 +1579,7 @@ fn load_state_view_cached() -> StateView {
 
 fn build_state_from_view(view: &StateView) -> NapCatState {
     let mut state = NapCatState::default();
+    state.known_ingress_ids = view.ingress_seen.clone();
     for (ingress_id, meta) in &view.ingress_meta {
         let (text, attachments) = match view.ingress_messages.get(ingress_id) {
             Some(message) => (message.text.clone(), message.attachments.clone()),
@@ -1374,6 +1600,13 @@ fn build_state_from_view(view: &StateView) -> NapCatState {
                 submission_message_key(&meta.profile_id, &meta.user_id, &meta.platform_msg_id),
                 *ingress_id,
             );
+        }
+        if meta.received_at_ms > 0 {
+            let wm_key = user_watermark_key(&meta.profile_id, &meta.user_id);
+            let entry = state.user_last_ingress_ms.entry(wm_key).or_insert(0);
+            if meta.received_at_ms > *entry {
+                *entry = meta.received_at_ms;
+            }
         }
     }
     for (post_id, ingress_ids) in &view.post_ingress {
@@ -1678,95 +1911,80 @@ fn reject_response(status: StatusCode, message: &str) -> Result<Response, ErrorR
     Err(response)
 }
 
-pub fn spawn_napcat_ws(
+pub async fn spawn_napcat_ws_checked(
     cmd_tx: mpsc::Sender<Command>,
     bus_rx: broadcast::Receiver<oqqwall_rust_core::EventEnvelope>,
     base_url: String,
     runtimes: Vec<NapCatRuntimeConfig>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let base = match parse_reverse_base_url(&base_url) {
-            Ok(base) => base,
-            Err(_err) => {
-                debug_log!(
-                    "napcat ws server skipped: base_url={} err={}",
-                    base_url,
-                    _err
-                );
-                return;
-            }
-        };
-        debug_log!(
-            "napcat ws server start: base_url={} bind_addr={} path={}",
-            base_url,
-            base.bind_addr,
-            base.path
-        );
-        let state_view = load_state_view_cached();
-        let mut account_map: HashMap<String, RuntimeEntry> = HashMap::new();
-        let mut fallback_entry: Option<RuntimeEntry> = None;
-        for runtime in runtimes {
-            set_group_accounts(&runtime.group_id, runtime.accounts.clone());
-            set_group_user_notification_settings(
-                &runtime.group_id,
-                runtime.user_notifications.clone(),
-            );
-            set_group_agent_commands(&runtime.group_id, runtime.agent_commands.clone());
-            set_group_agent_command_admins(&runtime.group_id, runtime.agent_command_admins.clone());
-            if runtime.accounts.is_empty() {
-                let entry = RuntimeEntry {
-                    runtime: runtime.clone(),
-                    state: Arc::new(Mutex::new(build_state_from_view(&state_view))),
-                };
-                if fallback_entry.is_none() {
-                    debug_log!(
-                        "napcat ws fallback enabled: group_id={} reason=accounts_empty",
-                        runtime.group_id
-                    );
-                    fallback_entry = Some(entry);
-                } else {
-                    debug_log!(
-                        "napcat ws skipped: group_id={} reason=accounts_empty",
-                        runtime.group_id
-                    );
-                }
-                continue;
-            }
+) -> Result<Option<(String, JoinHandle<()>)>, String> {
+    DRIVER_STARTED_AT.get_or_init(Instant::now);
+    let base = parse_reverse_base_url(&base_url)
+        .map_err(|err| format!("NapCat WS 地址 '{}' 解析失败: {}", base_url, err))?;
+    debug_log!(
+        "napcat ws server start: base_url={} bind_addr={} path={}",
+        base_url,
+        base.bind_addr,
+        base.path
+    );
+    let state_view = load_state_view_cached();
+    let mut account_map: HashMap<String, RuntimeEntry> = HashMap::new();
+    let mut fallback_entry: Option<RuntimeEntry> = None;
+    for runtime in runtimes {
+        set_group_accounts(&runtime.group_id, runtime.accounts.clone());
+        set_group_user_notification_settings(&runtime.group_id, runtime.user_notifications.clone());
+        set_group_quick_replies(&runtime.group_id, runtime.quick_replies.clone());
+        set_group_review_shortcuts(&runtime.group_id, runtime.review_shortcuts.clone());
+        set_group_global_shortcuts(&runtime.group_id, runtime.global_shortcuts.clone());
+        set_group_agent_commands(&runtime.group_id, runtime.agent_commands.clone());
+        set_group_agent_command_admins(&runtime.group_id, runtime.agent_command_admins.clone());
+        if runtime.accounts.is_empty() {
             let entry = RuntimeEntry {
                 runtime: runtime.clone(),
                 state: Arc::new(Mutex::new(build_state_from_view(&state_view))),
             };
-            for account in &runtime.accounts {
-                if account_map.contains_key(account) {
-                    debug_log!(
-                        "napcat ws account ignored: account_id={} group_id={}",
-                        account,
-                        runtime.group_id
-                    );
-                    continue;
-                }
-                account_map.insert(account.clone(), entry.clone());
-            }
-        }
-        if account_map.is_empty() && fallback_entry.is_none() {
-            debug_log!("napcat ws server skipped: no accounts registered");
-            return;
-        }
-        let account_map = Arc::new(account_map);
-        let fallback_entry = fallback_entry;
-        let active_accounts: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let listener = match TcpListener::bind(&base.bind_addr).await {
-            Ok(listener) => listener,
-            Err(_err) => {
+            if fallback_entry.is_none() {
                 debug_log!(
-                    "napcat ws server bind failed: addr={} err={}",
-                    base.bind_addr,
-                    _err
+                    "napcat ws fallback enabled: group_id={} reason=accounts_empty",
+                    runtime.group_id
                 );
-                return;
+                fallback_entry = Some(entry);
+            } else {
+                debug_log!(
+                    "napcat ws skipped: group_id={} reason=accounts_empty",
+                    runtime.group_id
+                );
             }
+            continue;
+        }
+        let entry = RuntimeEntry {
+            runtime: runtime.clone(),
+            state: Arc::new(Mutex::new(build_state_from_view(&state_view))),
         };
+        for account in &runtime.accounts {
+            if account_map.contains_key(account) {
+                debug_log!(
+                    "napcat ws account ignored: account_id={} group_id={}",
+                    account,
+                    runtime.group_id
+                );
+                continue;
+            }
+            account_map.insert(account.clone(), entry.clone());
+        }
+    }
+    if account_map.is_empty() && fallback_entry.is_none() {
+        debug_log!("napcat ws server skipped: no accounts registered");
+        return Ok(None);
+    }
+    let listener = TcpListener::bind(&base.bind_addr)
+        .await
+        .map_err(|err| format!("NapCat WS 监听地址 '{}' 绑定失败: {}", base.bind_addr, err))?;
+    let listen_display = format!("{}{}", base.bind_addr, base.path);
+    let account_map = Arc::new(account_map);
+    let active_accounts: Arc<Mutex<HashMap<String, ActiveWsConnection>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
+    let handle = tokio::spawn(async move {
         loop {
             let (stream, _addr) = match listener.accept().await {
                 Ok(pair) => pair,
@@ -1789,7 +2007,7 @@ pub fn spawn_napcat_ws(
                 let accept_result =
                     accept_hdr_async(stream, move |req: &Request, resp: Response| {
                         let account = extract_account_from_path(req.uri().path(), &base_path);
-                        *capture.lock().unwrap() = account.clone();
+                        *capture.lock().unwrap_or_else(|err| err.into_inner()) = account.clone();
                         let Some(account) = account else {
                             return reject_response(StatusCode::NOT_FOUND, "missing account");
                         };
@@ -1816,7 +2034,9 @@ pub fn spawn_napcat_ws(
                     }
                 };
                 let account = {
-                    let guard = account_capture.lock().unwrap();
+                    let guard = account_capture
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner());
                     guard.clone()
                 };
                 let account = match account {
@@ -1834,62 +2054,116 @@ pub fn spawn_napcat_ws(
                     let _ = ws_stream.close(None).await;
                     return;
                 };
-                let inserted = {
+                let generation = NEXT_WS_SESSION_GEN.fetch_add(1, Ordering::Relaxed);
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                let replaced_old = {
                     let mut guard = active_accounts.lock().await;
-                    if guard.contains(&account) {
-                        false
-                    } else {
-                        guard.insert(account.clone());
+                    let prev = guard.insert(
+                        account.clone(),
+                        ActiveWsConnection {
+                            generation,
+                            cancel_tx: Some(cancel_tx),
+                        },
+                    );
+                    if let Some(mut old) = prev {
+                        if let Some(tx) = old.cancel_tx.take() {
+                            let _ = tx.send(());
+                        }
                         true
+                    } else {
+                        false
                     }
                 };
-                if !inserted {
-                    debug_log!(
-                        "napcat ws duplicate connection ignored: account_id={}",
-                        account
+                if replaced_old {
+                    println!(
+                        "NapCat WS 收到合法重连，已平滑接管旧会话: account_id={} group_id={}",
+                        account, entry.runtime.group_id
                     );
-                    let _ = ws_stream.close(None).await;
-                    return;
+                } else {
+                    println!(
+                        "NapCat WS 已连接: account_id={} group_id={}",
+                        account, entry.runtime.group_id
+                    );
                 }
-                println!(
-                    "NapCat WS 已连接: account_id={} group_id={}",
-                    account, entry.runtime.group_id
-                );
                 run_napcat_session(
                     cmd_tx,
                     bus_rx,
                     entry.runtime.clone(),
                     Arc::clone(&entry.state),
                     account.clone(),
+                    generation,
                     ws_stream,
+                    cancel_rx,
                 )
                 .await;
-                let mut guard = active_accounts.lock().await;
-                guard.remove(&account);
+                let is_current = {
+                    let mut guard = active_accounts.lock().await;
+                    let matches_gen = guard
+                        .get(&account)
+                        .is_some_and(|conn| conn.generation == generation);
+                    if matches_gen {
+                        guard.remove(&account);
+                    }
+                    matches_gen
+                };
+                if is_current {
+                    println!(
+                        "NapCat WS 已断开: account_id={} group_id={}",
+                        account, entry.runtime.group_id
+                    );
+                }
                 debug_log!(
-                    "napcat ws disconnected: account_id={} group_id={}",
+                    "napcat ws disconnected: account_id={} group_id={} replaced={}",
                     account,
-                    entry.runtime.group_id
+                    entry.runtime.group_id,
+                    !is_current
                 );
             });
+        }
+    });
+    Ok(Some((listen_display, handle)))
+}
+
+#[allow(dead_code)]
+pub fn spawn_napcat_ws(
+    cmd_tx: mpsc::Sender<Command>,
+    bus_rx: broadcast::Receiver<oqqwall_rust_core::EventEnvelope>,
+    base_url: String,
+    runtimes: Vec<NapCatRuntimeConfig>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        match spawn_napcat_ws_checked(cmd_tx, bus_rx, base_url, runtimes).await {
+            Ok(Some((_, handle))) => {
+                let _ = handle.await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("{}", err);
+            }
         }
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_napcat_session(
     cmd_tx: mpsc::Sender<Command>,
     bus_rx: broadcast::Receiver<oqqwall_rust_core::EventEnvelope>,
     runtime: NapCatRuntimeConfig,
     state: Arc<Mutex<NapCatState>>,
     account_id: String,
+    generation: u64,
     ws_stream: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    cancel_rx: oneshot::Receiver<()>,
 ) {
     let (mut ws_write, mut ws_read) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(32);
+    let last_inbound_ms = Arc::new(AtomicI64::new(now_ms()));
     let state_ref = Arc::clone(&state);
     register_ws_session(
         &account_id,
         NapCatWsSession {
+            generation,
             out_tx: out_tx.clone(),
             state: Arc::clone(&state_ref),
         },
@@ -1907,8 +2181,17 @@ async fn run_napcat_session(
 
     let account_id_writer = account_id.clone();
     let mut writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let msg = Message::Text(msg);
+        loop {
+            let msg = tokio::select! {
+                ctrl = ctrl_rx.recv() => match ctrl {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                text = out_rx.recv() => match text {
+                    Some(text) => Message::Text(text),
+                    None => break,
+                },
+            };
             debug_log_ws_frame(&account_id_writer, "outbound", &msg);
             if ws_write.send(msg).await.is_err() {
                 debug_log!("napcat ws writer send failed");
@@ -1921,7 +2204,9 @@ async fn run_napcat_session(
     let runtime_read = runtime.clone();
     let state_read = Arc::clone(&state_ref);
     let out_tx_read = out_tx.clone();
+    let ctrl_tx_read = ctrl_tx.clone();
     let account_id_read = account_id.clone();
+    let last_inbound_read = Arc::clone(&last_inbound_ms);
     let mut reader = tokio::spawn(async move {
         while let Some(msg) = ws_read.next().await {
             let msg = match msg {
@@ -1931,10 +2216,23 @@ async fn run_napcat_session(
                     break;
                 }
             };
+            last_inbound_read.store(now_ms(), Ordering::Relaxed);
             debug_log_ws_frame(&account_id_read, "inbound", &msg);
-            if !msg.is_text() {
-                debug_log!("napcat ws ignoring non-text message");
-                continue;
+            match msg {
+                Message::Close(_) => {
+                    debug_log!("napcat ws received close frame");
+                    break;
+                }
+                Message::Ping(payload) => {
+                    let _ = ctrl_tx_read.try_send(Message::Pong(payload));
+                    continue;
+                }
+                Message::Pong(_) => continue,
+                Message::Text(_) => {}
+                _ => {
+                    debug_log!("napcat ws ignoring non-text message");
+                    continue;
+                }
             }
             let text = match msg.to_text() {
                 Ok(text) => text,
@@ -1966,6 +2264,24 @@ async fn run_napcat_session(
             {
                 debug_log!("napcat ws inbound command: {:?}", command);
                 let _ = cmd_tx_read.send(command).await;
+            }
+        }
+    });
+
+    let ctrl_tx_hb = ctrl_tx.clone();
+    let last_inbound_hb = Arc::clone(&last_inbound_ms);
+    let mut heartbeat = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(WS_HEARTBEAT_INTERVAL_SEC));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let idle_ms = now_ms().saturating_sub(last_inbound_hb.load(Ordering::Relaxed));
+            if idle_ms >= WS_IDLE_TIMEOUT_MS {
+                debug_log!("napcat ws heartbeat idle timeout: {}ms", idle_ms);
+                break;
+            }
+            if ctrl_tx_hb.send(Message::Ping(Vec::new())).await.is_err() {
+                break;
             }
         }
     });
@@ -2008,19 +2324,283 @@ async fn run_napcat_session(
         }
     });
 
-    // A closed WebSocket reader must tear down the whole session; otherwise
-    // reconnects are treated as duplicate accounts until the app restarts.
+    let cmd_tx_sync = cmd_tx.clone();
+    let runtime_sync = runtime.clone();
+    let state_sync = Arc::clone(&state_ref);
+    let out_tx_sync = out_tx.clone();
+    let account_id_sync = account_id.clone();
+    let unread_sync_task = tokio::spawn(async move {
+        sync_unread_private_messages_on_online(
+            runtime_sync,
+            state_sync,
+            cmd_tx_sync,
+            out_tx_sync,
+            account_id_sync,
+            generation,
+        )
+        .await;
+    });
+
+    // 任一关键任务退出或收到新连接接管信号时，立即回收整个会话避免僵尸半开连接。
     tokio::select! {
         _ = &mut writer => {}
         _ = &mut reader => {}
         _ = &mut bus_task => {}
+        _ = &mut heartbeat => {}
+        _ = cancel_rx => {}
     }
+    unread_sync_task.abort();
     writer.abort();
     reader.abort();
     bus_task.abort();
-    let _ = tokio::join!(writer, reader, bus_task);
-    unregister_ws_session(&account_id);
-    notify_account_online_change(&runtime, &account_id, false).await;
+    heartbeat.abort();
+    let _ = tokio::join!(writer, reader, bus_task, heartbeat, unread_sync_task);
+    if unregister_ws_session_if_generation(&account_id, generation) {
+        notify_account_online_change(&runtime, &account_id, false).await;
+    }
+}
+
+const MAX_SEEN_PRIVATE_MESSAGES: usize = 8192;
+const UNREAD_SYNC_START_DELAY_MS: u64 = 1_500;
+const UNREAD_SYNC_API_TIMEOUT_SEC: u64 = 15;
+
+static UNREAD_SYNC_STORE: OnceLock<std::sync::Mutex<UnreadSyncStore>> = OnceLock::new();
+
+fn unread_sync_store() -> &'static std::sync::Mutex<UnreadSyncStore> {
+    UNREAD_SYNC_STORE.get_or_init(|| {
+        let data_dir = env::var("OQQWALL_DATA_DIR").unwrap_or_else(|_| "data".to_string());
+        std::sync::Mutex::new(UnreadSyncStore::load_from_data_dir(&data_dir))
+    })
+}
+
+fn mark_private_message_seen(
+    state: &mut NapCatState,
+    account_id: &str,
+    user_id: &str,
+    message_id: &str,
+) -> bool {
+    let trimmed = message_id.trim();
+    if trimmed.is_empty() || trimmed == "0" {
+        return true;
+    }
+    let key = private_message_key(account_id, user_id, trimmed);
+    if !state.seen_private_message_set.insert(key.clone()) {
+        return false;
+    }
+    state.seen_private_messages.push_back(key);
+    while state.seen_private_messages.len() > MAX_SEEN_PRIVATE_MESSAGES {
+        if let Some(oldest) = state.seen_private_messages.pop_front() {
+            state.seen_private_message_set.remove(&oldest);
+        }
+    }
+    true
+}
+
+fn record_unread_sync_progress(
+    account_id: &str,
+    user_id: &str,
+    message_id: &str,
+    timestamp_ms: i64,
+    persist_immediately: bool,
+) {
+    let mut store = unread_sync_store()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    store.record_message(account_id, user_id, message_id, timestamp_ms);
+    if persist_immediately && !cfg!(test) {
+        if let Err(_err) = store.save_if_dirty() {
+            debug_log!("napcat unread sync persist failed: {}", _err);
+        }
+    }
+}
+
+fn is_active_ws_generation(account_id: &str, generation: u64) -> bool {
+    lookup_ws_session(account_id)
+        .map(|session| session.generation == generation)
+        .unwrap_or(false)
+}
+
+async fn sync_unread_private_messages_on_online(
+    runtime: NapCatRuntimeConfig,
+    state: Arc<Mutex<NapCatState>>,
+    cmd_tx: mpsc::Sender<Command>,
+    out_tx: mpsc::Sender<String>,
+    account_id: String,
+    generation: u64,
+) {
+    // 稍作等待让 WS 握手和初始实时消息流稳定，再拉取离线未读私聊。
+    sleep(Duration::from_millis(UNREAD_SYNC_START_DELAY_MS)).await;
+    if !is_active_ws_generation(&account_id, generation) {
+        return;
+    }
+
+    let timeout = Duration::from_secs(UNREAD_SYNC_API_TIMEOUT_SEC);
+    let recent_resp = match napcat_ws_request(
+        &account_id,
+        "get_recent_contact",
+        json!({ "count": UNREAD_SYNC_RECENT_CONTACT_COUNT }),
+        timeout,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!(
+                "NapCat WS 上线未读同步跳过: account_id={} get_recent_contact 失败: {}",
+                account_id, err
+            );
+            return;
+        }
+    };
+
+    let now = now_ms();
+    let recent_data = recent_resp.get("data").unwrap_or(&recent_resp);
+    let contacts = extract_recent_private_contacts(recent_data, &account_id, now);
+    if contacts.is_empty() {
+        eprintln!(
+            "NapCat WS 上线未读同步完成: account_id={} 无需补收未读私聊",
+            account_id
+        );
+        return;
+    }
+
+    let mut checked_contacts = 0usize;
+    let mut fetched_unread = 0usize;
+    let mut enqueued_commands = 0usize;
+
+    for contact in contacts {
+        if !is_active_ws_generation(&account_id, generation) {
+            break;
+        }
+        checked_contacts = checked_contacts.saturating_add(1);
+
+        let history_messages = match napcat_ws_request(
+            &account_id,
+            "get_friend_msg_history",
+            json!({
+                "user_id": contact.peer_uin,
+                "message_seq": 0,
+                "count": UNREAD_SYNC_HISTORY_COUNT
+            }),
+            timeout,
+        )
+        .await
+        {
+            Ok(resp) => resp
+                .get("data")
+                .and_then(|d| d.get("messages"))
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default(),
+            Err(_err) => {
+                debug_log!(
+                    "napcat unread sync history fallback: account_id={} user_id={} err={}",
+                    account_id,
+                    contact.peer_uin,
+                    _err
+                );
+                contact.latest_msg.clone().into_iter().collect()
+            }
+        };
+
+        let raw_messages = if history_messages.is_empty() {
+            contact.latest_msg.clone().into_iter().collect()
+        } else {
+            history_messages
+        };
+        if raw_messages.is_empty() {
+            continue;
+        }
+
+        let (known_ingress_ids, submitted_keys, user_last_ingress_ms) = {
+            let guard = state.lock().await;
+            let wm_key = user_watermark_key(&account_id, &contact.peer_uin);
+            (
+                guard.known_ingress_ids.clone(),
+                guard
+                    .submitted_message_ingress
+                    .keys()
+                    .cloned()
+                    .collect::<HashSet<String>>(),
+                guard
+                    .user_last_ingress_ms
+                    .get(&wm_key)
+                    .copied()
+                    .unwrap_or(0),
+            )
+        };
+
+        let missed = {
+            let store = unread_sync_store()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            let persisted_wm = store.user_watermark_ms(&account_id, &contact.peer_uin);
+            let effective_wm = user_last_ingress_ms.max(persisted_wm);
+            select_missed_private_messages(
+                &raw_messages,
+                &account_id,
+                &contact.peer_uin,
+                &contact.peer_name,
+                now,
+                effective_wm,
+                &known_ingress_ids,
+                &submitted_keys,
+                &store,
+            )
+        };
+
+        if missed.is_empty() {
+            continue;
+        }
+
+        let mut synced_for_contact = 0usize;
+        for msg in missed {
+            if !is_active_ws_generation(&account_id, generation) {
+                break;
+            }
+            fetched_unread = fetched_unread.saturating_add(1);
+            synced_for_contact = synced_for_contact.saturating_add(1);
+            if let Some(command) =
+                parse_inbound_event(&runtime, &state, &cmd_tx, &out_tx, &account_id, &msg.event)
+                    .await
+            {
+                if cmd_tx.send(command).await.is_ok() {
+                    enqueued_commands = enqueued_commands.saturating_add(1);
+                }
+            }
+            record_unread_sync_progress(
+                &account_id,
+                &contact.peer_uin,
+                &msg.message_id,
+                msg.timestamp_ms.max(contact.msg_time_ms),
+                false,
+            );
+        }
+
+        if synced_for_contact > 0 {
+            let _ = napcat_ws_request(
+                &account_id,
+                "mark_private_msg_as_read",
+                json!({ "user_id": contact.peer_uin }),
+                Duration::from_secs(10),
+            )
+            .await;
+        }
+    }
+
+    {
+        let mut store = unread_sync_store()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Err(_err) = store.save_if_dirty() {
+            debug_log!("napcat unread sync save failed: {}", _err);
+        }
+    }
+
+    eprintln!(
+        "NapCat WS 上线未读同步完成: account_id={} 检查私聊会话={} 补收未读={} 入队投稿={}",
+        account_id, checked_contacts, fetched_unread, enqueued_commands
+    );
 }
 
 fn should_send_startup_notice(group_id: &str) -> bool {
@@ -2045,6 +2625,21 @@ fn group_user_notification_settings()
     GROUP_USER_NOTIFICATION_SETTINGS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+fn group_quick_replies()
+-> &'static std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<HashMap<String, String>>>>> {
+    GROUP_QUICK_REPLIES.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn group_review_shortcuts()
+-> &'static std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<HashMap<String, String>>>>> {
+    GROUP_REVIEW_SHORTCUTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn group_global_shortcuts()
+-> &'static std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<HashMap<String, String>>>>> {
+    GROUP_GLOBAL_SHORTCUTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
 fn group_agent_commands() -> &'static std::sync::Mutex<
     HashMap<String, Arc<std::sync::Mutex<HashMap<String, AgentCommandConfig>>>>,
 > {
@@ -2064,12 +2659,29 @@ fn register_ws_session(account_id: &str, session: NapCatWsSession) {
     guard.insert(account_id.to_string(), session);
 }
 
+#[allow(dead_code)]
 fn unregister_ws_session(account_id: &str) {
     let mut guard = match ws_sessions().lock() {
         Ok(guard) => guard,
         Err(err) => err.into_inner(),
     };
     guard.remove(account_id);
+}
+
+fn unregister_ws_session_if_generation(account_id: &str, generation: u64) -> bool {
+    let mut guard = match ws_sessions().lock() {
+        Ok(guard) => guard,
+        Err(err) => err.into_inner(),
+    };
+    if guard
+        .get(account_id)
+        .is_some_and(|session| session.generation == generation)
+    {
+        guard.remove(account_id);
+        true
+    } else {
+        false
+    }
 }
 
 fn lookup_ws_session(account_id: &str) -> Option<NapCatWsSession> {
@@ -2120,6 +2732,87 @@ fn set_group_agent_command_admins(group_id: &str, admins: Arc<std::sync::Mutex<V
         Err(err) => err.into_inner(),
     };
     guard.insert(group_id.to_string(), admins);
+}
+
+fn set_group_quick_replies(group_id: &str, map: Arc<std::sync::Mutex<HashMap<String, String>>>) {
+    let mut guard = group_quick_replies()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.insert(group_id.to_string(), map);
+}
+
+fn set_group_review_shortcuts(group_id: &str, map: Arc<std::sync::Mutex<HashMap<String, String>>>) {
+    let mut guard = group_review_shortcuts()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.insert(group_id.to_string(), map);
+}
+
+fn set_group_global_shortcuts(group_id: &str, map: Arc<std::sync::Mutex<HashMap<String, String>>>) {
+    let mut guard = group_global_shortcuts()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.insert(group_id.to_string(), map);
+}
+
+pub fn update_group_quick_replies(
+    group_id: &str,
+    quick_replies: HashMap<String, String>,
+) -> Result<(), String> {
+    let guard = group_quick_replies()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let Some(shared) = guard.get(group_id).cloned() else {
+        return Err(format!(
+            "group {} quick_replies runtime not found",
+            group_id
+        ));
+    };
+    let mut shared_guard = shared
+        .lock()
+        .map_err(|_| format!("group {} quick_replies lock poisoned", group_id))?;
+    *shared_guard = quick_replies;
+    Ok(())
+}
+
+pub fn update_group_review_shortcuts(
+    group_id: &str,
+    shortcuts: HashMap<String, String>,
+) -> Result<(), String> {
+    let guard = group_review_shortcuts()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let Some(shared) = guard.get(group_id).cloned() else {
+        return Err(format!(
+            "group {} review_shortcuts runtime not found",
+            group_id
+        ));
+    };
+    let mut shared_guard = shared
+        .lock()
+        .map_err(|_| format!("group {} review_shortcuts lock poisoned", group_id))?;
+    *shared_guard = shortcuts;
+    Ok(())
+}
+
+pub fn update_group_global_shortcuts(
+    group_id: &str,
+    shortcuts: HashMap<String, String>,
+) -> Result<(), String> {
+    let guard = group_global_shortcuts()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    let Some(shared) = guard.get(group_id).cloned() else {
+        return Err(format!(
+            "group {} global_shortcuts runtime not found",
+            group_id
+        ));
+    };
+    let mut shared_guard = shared
+        .lock()
+        .map_err(|_| format!("group {} global_shortcuts lock poisoned", group_id))?;
+    *shared_guard = shortcuts;
+    Ok(())
 }
 
 pub fn update_group_user_notification_settings(
@@ -2299,16 +2992,22 @@ async fn build_action_from_event(
         Event::Ingress(IngressEvent::InputStatusUpdated { .. }) => None,
         Event::Ingress(IngressEvent::MessageAccepted {
             ingress_id,
+            profile_id,
             user_id,
             sender_name,
+            platform_msg_id,
+            received_at_ms,
             message,
             route_meta,
             ..
         })
         | Event::Ingress(IngressEvent::MessageSynced {
             ingress_id,
+            profile_id,
             user_id,
             sender_name,
+            platform_msg_id,
+            received_at_ms,
             message,
             route_meta,
             ..
@@ -2319,6 +3018,20 @@ async fn build_action_from_event(
                 .pending_summary
                 .remove(&ingress_id)
                 .unwrap_or_else(|| text.clone());
+            guard.known_ingress_ids.insert(ingress_id);
+            if !platform_msg_id.trim().is_empty() {
+                guard.submitted_message_ingress.insert(
+                    submission_message_key(&profile_id, &user_id, &platform_msg_id),
+                    ingress_id,
+                );
+            }
+            if received_at_ms > 0 {
+                let wm_key = user_watermark_key(&profile_id, &user_id);
+                let entry = guard.user_last_ingress_ms.entry(wm_key).or_insert(0);
+                if received_at_ms > *entry {
+                    *entry = received_at_ms;
+                }
+            }
             guard.ingress_summary.insert(
                 ingress_id,
                 IngressSummary {
@@ -4148,6 +4861,20 @@ async fn parse_inbound_event(
     }
 
     if message_type == "private" {
+        {
+            let mut guard = state.lock().await;
+            if !mark_private_message_seen(&mut guard, &self_id, &user_id, &message_id) {
+                debug_log!(
+                    "napcat inbound skipped duplicate private message: account_id={} user_id={} message_id={}",
+                    self_id,
+                    user_id,
+                    message_id
+                );
+                return None;
+            }
+        }
+        record_unread_sync_progress(&self_id, &user_id, &message_id, timestamp_ms, true);
+
         let raw_message = value.get("raw_message").and_then(|v| v.as_str());
         let raw_trimmed = raw_message.unwrap_or("").trim();
 
@@ -4160,7 +4887,9 @@ async fn parse_inbound_event(
         if builtin_submission_command == Some(PrivateSubmissionCommand::Start) {
             {
                 let mut guard = state.lock().await;
+                let _ = prune_expired_submission_sessions(&mut guard, &self_id, timestamp_ms);
                 if let Some(old_session) = guard.submission_sessions.remove(&user_id) {
+                    guard.submission_session_last_activity.remove(&user_id);
                     clear_submission_prefetch_for_session(
                         &mut guard,
                         &self_id,
@@ -4177,6 +4906,7 @@ async fn parse_inbound_event(
                         confirming: false,
                     },
                 );
+                touch_submission_session(&mut guard, &user_id, timestamp_ms);
             }
             send_private_text(
                 out_tx,
@@ -4187,9 +4917,30 @@ async fn parse_inbound_event(
             return None;
         }
 
+        let current_session_expired = {
+            let mut guard = state.lock().await;
+            prune_expired_submission_sessions(&mut guard, &self_id, timestamp_ms)
+                .into_iter()
+                .any(|uid| uid == user_id)
+        };
+        if current_session_expired
+            && builtin_submission_command != Some(PrivateSubmissionCommand::Cancel)
+        {
+            send_private_text(
+                out_tx,
+                &user_id,
+                "您之前的投稿会话已超过 2 小时未操作，已自动关闭。如需继续投稿请重新发送 #投稿。",
+            )
+            .await;
+            if builtin_submission_command.is_some() {
+                return None;
+            }
+        }
+
         {
             let mut guard = state.lock().await;
             if guard.submission_sessions.contains_key(&user_id) {
+                touch_submission_session(&mut guard, &user_id, timestamp_ms);
                 if builtin_submission_command == Some(PrivateSubmissionCommand::Finish) {
                     let count = if let Some(session) = guard.submission_sessions.get_mut(&user_id) {
                         session.confirming = true;
@@ -4542,6 +5293,20 @@ async fn parse_inbound_event(
         }
         if runtime.submission_session_required {
             send_private_text(out_tx, &user_id, "请先发送 #开始投稿，再发送稿件内容。").await;
+            return None;
+        }
+        let noise_filter = current_group_noise_filter(&runtime.group_id);
+        if let Some(_reason) = should_ignore_as_noise(&noise_filter, &text, &attachments) {
+            debug_log!(
+                "napcat inbound ignored by local noise filter: group_id={} user_id={} reason={}",
+                runtime.group_id,
+                user_id,
+                _reason
+            );
+            let hint = noise_filter.reply_hint.trim();
+            if !hint.is_empty() {
+                send_private_text(out_tx, &user_id, hint).await;
+            }
             return None;
         }
         let ingress_id = derive_ingress_id(&[
@@ -6455,8 +7220,54 @@ fn build_selfcheck_report(runtime: &NapCatRuntimeConfig, state: &NapCatState) ->
         runtime.accounts.join(", ")
     };
 
+    let active_submission_sessions = state
+        .submission_sessions
+        .values()
+        .filter(|session| session.group_id == runtime.group_id)
+        .count();
+    let failed_posts = state
+        .post_stage
+        .iter()
+        .filter(|(post_id, stage)| {
+            **stage == PostStage::Failed
+                && state
+                    .post_group
+                    .get(post_id)
+                    .map(|group| group == &runtime.group_id)
+                    .unwrap_or(false)
+        })
+        .count();
+    let sent_posts = state
+        .post_stage
+        .iter()
+        .filter(|(post_id, stage)| {
+            **stage == PostStage::Sent
+                && state
+                    .post_group
+                    .get(post_id)
+                    .map(|group| group == &runtime.group_id)
+                    .unwrap_or(false)
+        })
+        .count();
+    let noise_filter = current_group_noise_filter(&runtime.group_id);
+    let noise_filter_status = if noise_filter.enabled {
+        format!("已开启（{} 条关键词）", noise_filter.ignore_keywords.len())
+    } else {
+        "未开启".to_string()
+    };
+    let uptime_sec = DRIVER_STARTED_AT
+        .get()
+        .map(|started| started.elapsed().as_secs())
+        .unwrap_or(0);
+    let uptime_text = format!(
+        "{}小时{}分{}秒",
+        uptime_sec / 3600,
+        (uptime_sec % 3600) / 60,
+        uptime_sec % 60
+    );
+
     format!(
-        "系统自检报告\n组: {}\n审核群: {}\nNapCat: {} (token {})\n账号: 配置 {} 个, 在线 {} 个\n账号列表: {}\n待审核: {}\n待发送: {}\n发送中: {}\n黑名单: {}\n快捷回复: {}\n审核快捷指令: {}\n全局快捷指令: {}\nAgent 指令: {}\n队列策略: max_post_stack={}",
+        "系统自检报告\n组: {}\n审核群: {}\nNapCat: {} (token {})\n账号: 配置 {} 个, 在线 {} 个\n账号列表: {}\n服务已运行: {}\n待审核: {} | 待发送: {} | 发送中: {}\n发送失败: {} | 已发送: {} | 活跃投稿会话: {}\n黑名单: {} | 无效消息拦截: {}\n快捷回复: {} | 审核快捷: {} | 全局快捷: {} | Agent 指令: {}\n队列策略: max_post_stack={}",
         runtime.group_id,
         audit_group,
         ws_base,
@@ -6464,10 +7275,15 @@ fn build_selfcheck_report(runtime: &NapCatRuntimeConfig, state: &NapCatState) ->
         accounts_cfg,
         online_accounts,
         account_ids,
+        uptime_text,
         pending_reviews,
         pending_send,
         sending,
+        failed_posts,
+        sent_posts,
+        active_submission_sessions,
         blacklist,
+        noise_filter_status,
         quick_replies,
         review_shortcuts,
         global_shortcuts,
@@ -9109,7 +9925,13 @@ async fn execute_agent_command_blocks(
                 ensure_private_agent_block(meta.trigger)?;
                 ensure_submission_session_enabled(runtime)?;
                 let mut guard = state.lock().await;
+                let _ = prune_expired_submission_sessions(
+                    &mut guard,
+                    &meta.account_id,
+                    meta.timestamp_ms,
+                );
                 if let Some(old_session) = guard.submission_sessions.remove(&meta.user_id) {
+                    guard.submission_session_last_activity.remove(&meta.user_id);
                     clear_submission_prefetch_for_session(
                         &mut guard,
                         &meta.account_id,
@@ -9126,6 +9948,7 @@ async fn execute_agent_command_blocks(
                         confirming: false,
                     },
                 );
+                touch_submission_session(&mut guard, &meta.user_id, meta.timestamp_ms);
             }
             AgentCommandBlock::FinishSubmissionSession => {
                 ensure_private_agent_block(meta.trigger)?;
@@ -9133,6 +9956,7 @@ async fn execute_agent_command_blocks(
                 let mut guard = state.lock().await;
                 if let Some(session) = guard.submission_sessions.get_mut(&meta.user_id) {
                     session.confirming = true;
+                    touch_submission_session(&mut guard, &meta.user_id, meta.timestamp_ms);
                 }
             }
             AgentCommandBlock::ResumeSubmissionSession => {
@@ -9141,6 +9965,7 @@ async fn execute_agent_command_blocks(
                 let mut guard = state.lock().await;
                 if let Some(session) = guard.submission_sessions.get_mut(&meta.user_id) {
                     session.confirming = false;
+                    touch_submission_session(&mut guard, &meta.user_id, meta.timestamp_ms);
                 }
             }
             AgentCommandBlock::SubmitSubmissionSession => {
@@ -10321,6 +11146,7 @@ mod tests {
     fn mock_session() -> NapCatWsSession {
         let (out_tx, _out_rx) = mpsc::channel(1);
         NapCatWsSession {
+            generation: 0,
             out_tx,
             state: Arc::new(Mutex::new(NapCatState::default())),
         }
@@ -11036,6 +11862,7 @@ mod tests {
         register_ws_session(
             account_id,
             NapCatWsSession {
+                generation: 0,
                 out_tx: ws_out_tx,
                 state: Arc::clone(&ws_state),
             },
@@ -11128,6 +11955,7 @@ mod tests {
         register_ws_session(
             account_id,
             NapCatWsSession {
+                generation: 0,
                 out_tx: ws_out_tx,
                 state: Arc::clone(&ws_state),
             },
@@ -12469,5 +13297,101 @@ mod tests {
 
         state.post_external_code.insert(post_id, 1001);
         assert_eq!(validate_withdraw_action(&state, "group-a", 42), Ok(()));
+    }
+
+    #[test]
+    fn noise_filter_blocks_short_chatter_and_stickers_but_keeps_real_posts() {
+        let filter = NoiseFilterConfig {
+            enabled: true,
+            ..NoiseFilterConfig::default()
+        };
+        assert_eq!(
+            should_ignore_as_noise(&filter, "谢谢墙墙！", &[]),
+            Some("keyword_match")
+        );
+        assert_eq!(
+            should_ignore_as_noise(&filter, "感谢╰(*´︶`*)╯", &[]),
+            Some("keyword_match")
+        );
+        assert_eq!(
+            should_ignore_as_noise(&filter, "墙墙投稿", &[]),
+            Some("keyword_match")
+        );
+        assert_eq!(
+            should_ignore_as_noise(
+                &filter,
+                "",
+                &[IngressAttachment {
+                    kind: MediaKind::Sticker,
+                    name: None,
+                    reference: MediaReference::RemoteUrl {
+                        url: "https://example.com/s.png".to_string(),
+                    },
+                    size_bytes: None,
+                }]
+            ),
+            Some("sticker_only")
+        );
+        assert_eq!(
+            should_ignore_as_noise(&filter, "[[json:{\"app\":\"com.tencent\"}]]", &[]),
+            Some("json_card_only")
+        );
+        // 真正带有内容的投稿不会被误拦。
+        assert_eq!(
+            should_ignore_as_noise(
+                &filter,
+                "墙墙投稿 今天早上谁掉了一个小米手环 私信加我一下",
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            should_ignore_as_noise(
+                &filter,
+                "",
+                &[IngressAttachment {
+                    kind: MediaKind::Image,
+                    name: None,
+                    reference: MediaReference::RemoteUrl {
+                        url: "https://example.com/a.jpg".to_string(),
+                    },
+                    size_bytes: None,
+                }]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn prune_expired_submission_sessions_removes_only_idle_sessions() {
+        let mut state = NapCatState::default();
+        state.submission_sessions.insert(
+            "stale".to_string(),
+            SubmissionSession {
+                messages: Vec::new(),
+                started_at_ms: 1_000,
+                group_id: "g".to_string(),
+                confirming: false,
+            },
+        );
+        state.submission_sessions.insert(
+            "fresh".to_string(),
+            SubmissionSession {
+                messages: Vec::new(),
+                started_at_ms: 1_000,
+                group_id: "g".to_string(),
+                confirming: false,
+            },
+        );
+        touch_submission_session(&mut state, "fresh", SUBMISSION_SESSION_IDLE_TTL_MS);
+
+        let expired = prune_expired_submission_sessions(
+            &mut state,
+            "bot",
+            SUBMISSION_SESSION_IDLE_TTL_MS + 5_000,
+        );
+        assert_eq!(expired, vec!["stale".to_string()]);
+        assert!(!state.submission_sessions.contains_key("stale"));
+        assert!(state.submission_sessions.contains_key("fresh"));
     }
 }

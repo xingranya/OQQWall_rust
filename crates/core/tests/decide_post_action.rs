@@ -55,11 +55,29 @@ fn set_draft_transforms_rebuilds_and_requests_render() {
     for (idx, event) in events.into_iter().enumerate() {
         state = state.reduce(&wrap(event, 100 + idx as u128));
     }
-    assert_eq!(state.draft_transforms.get(&post_id), Some(&vec![transform]));
+    assert_eq!(
+        state.draft_transforms.get(&post_id),
+        Some(&vec![transform.clone()])
+    );
     assert_eq!(
         draft_labels(state.drafts.get(&post_id).unwrap()),
         vec!["p:caption", "img"]
     );
+
+    // 幂等验证：重复应用相同变换不再重新触发 PostDraftCreated / RenderRequested 死循环。
+    let repeated = oqqwall_rust_core::decide::decide(
+        &state,
+        &Command::PostAction(PostActionCommand {
+            post_id,
+            action: PostAction::SetDraftTransforms {
+                transforms: vec![transform],
+            },
+            operator_id: "agent".to_string(),
+            now_ms: 200,
+        }),
+        &CoreConfig::default(),
+    );
+    assert!(repeated.is_empty());
 }
 
 #[test]

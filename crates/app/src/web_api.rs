@@ -514,18 +514,21 @@ fn merge_request_tags(tags: &[String], singular_tag: Option<&Value>) -> Vec<Stri
     out
 }
 
-pub fn spawn_web_api(handle: &EngineHandle, config: &AppConfig) {
+pub async fn spawn_web_api(
+    handle: &EngineHandle,
+    config: &AppConfig,
+) -> Result<Option<String>, String> {
     if !config.web_api_enabled {
         debug_log!("web api disabled by config");
-        return;
+        return Ok(None);
     }
     let Some(root_token) = config.web_api_root_token.clone() else {
         debug_log!("web api disabled: missing api token");
-        return;
+        return Ok(None);
     };
     if root_token.len() < 32 {
         debug_log!("web api disabled: api token too short");
-        return;
+        return Ok(None);
     }
     let core_config = config.build_core_config();
     let mut account_group_by_account = HashMap::new();
@@ -581,19 +584,18 @@ pub fn spawn_web_api(handle: &EngineHandle, config: &AppConfig) {
         .with_state(state);
 
     let bind_addr = format!("0.0.0.0:{}", config.web_api_port);
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|err| format!("Web API 端口 '{}' 绑定失败: {}", bind_addr, err))?;
+    debug_log!("web api started: {}", bind_addr);
+    let listen_display = bind_addr.clone();
     tokio::spawn(async move {
-        let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
-            Ok(listener) => listener,
-            Err(_err) => {
-                debug_log!("web api bind failed {}: {}", bind_addr, _err);
-                return;
-            }
-        };
-        debug_log!("web api started: {}", bind_addr);
-        if let Err(_err) = axum::serve(listener, app).await {
-            debug_log!("web api stopped: {}", _err);
+        if let Err(err) = axum::serve(listener, app).await {
+            eprintln!("Web API 服务异常停止 ({}): {}", bind_addr, err);
+            debug_log!("web api stopped: {}", err);
         }
     });
+    Ok(Some(listen_display))
 }
 
 async fn login(

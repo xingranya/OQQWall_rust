@@ -1,4 +1,6 @@
-use oqqwall_rust_core::event::{DraftEvent, Event, IngressEvent};
+use oqqwall_rust_core::event::{
+    DraftEvent, Event, IngressEvent, RenderEvent, ReviewDecision, ReviewEvent, SendEvent,
+};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 
@@ -46,6 +48,63 @@ pub fn spawn_status_logger(handle: &EngineHandle) -> JoinHandle<()> {
                         group_id,
                         ingress_ids.len()
                     );
+                }
+                Event::Render(RenderEvent::RenderFailed {
+                    post_id,
+                    attempt,
+                    error,
+                    ..
+                }) => {
+                    eprintln!(
+                        "渲染失败 post_id={} attempt={} error={}",
+                        post_id.0, attempt, error
+                    );
+                }
+                Event::Review(ReviewEvent::ReviewDecisionRecorded {
+                    review_id,
+                    decision,
+                    decided_by,
+                    ..
+                }) => {
+                    let label = match decision {
+                        ReviewDecision::Approved => "通过",
+                        ReviewDecision::Rejected => "拒绝",
+                        ReviewDecision::Deleted => "删除",
+                        ReviewDecision::Deferred => "暂缓",
+                        ReviewDecision::Skipped => "跳过",
+                    };
+                    println!(
+                        "审核决定 review_id={} decision={} operator={}",
+                        review_id.0, label, decided_by
+                    );
+                }
+                Event::Send(SendEvent::SendSucceeded {
+                    post_id,
+                    account_id,
+                    remote_id,
+                    ..
+                }) => {
+                    println!(
+                        "投稿发送成功 post_id={} account={} remote_id={}",
+                        post_id.0,
+                        account_id,
+                        remote_id.as_deref().unwrap_or("-")
+                    );
+                }
+                Event::Send(SendEvent::SendFailed {
+                    post_id,
+                    account_id,
+                    attempt,
+                    error,
+                    ..
+                }) => {
+                    eprintln!(
+                        "投稿发送失败 post_id={} account={} attempt={} error={}",
+                        post_id.0, account_id, attempt, error
+                    );
+                }
+                Event::Send(SendEvent::SendGaveUp { post_id, reason }) => {
+                    eprintln!("投稿放弃重试 post_id={} reason={}", post_id.0, reason);
                 }
                 _ => {}
             }

@@ -1,6 +1,8 @@
 use oqqwall_rust_drivers::blob_cache;
 use oqqwall_rust_drivers::media_fetcher::{MediaFetcherRuntimeConfig, spawn_media_fetcher};
-use oqqwall_rust_drivers::napcat::{NapCatRuntimeConfig, spawn_napcat_ws};
+use oqqwall_rust_drivers::napcat::{
+    NapCatRuntimeConfig, spawn_napcat_ws_checked, update_group_noise_filter,
+};
 use oqqwall_rust_drivers::qzone::{QzoneRuntimeConfig, spawn_qzone_sender};
 use oqqwall_rust_drivers::renderer::{RendererRuntimeConfig, spawn_renderer};
 use std::collections::HashMap;
@@ -21,7 +23,10 @@ macro_rules! debug_log {
     ($($arg:tt)*) => {};
 }
 
-pub fn spawn_napcat_drivers(handle: &EngineHandle, config: &AppConfig) -> Result<(), String> {
+pub async fn spawn_napcat_drivers(
+    handle: &EngineHandle,
+    config: &AppConfig,
+) -> Result<Vec<String>, String> {
     blob_cache::configure_max_cache_mb(config.max_cache_mb);
     debug_log!(
         "blob cache configured: max_cache_mb={}",
@@ -61,6 +66,7 @@ pub fn spawn_napcat_drivers(handle: &EngineHandle, config: &AppConfig) -> Result
             agent_commands: Arc::new(Mutex::new(group.agent_commands.clone())),
             agent_command_admins: Arc::new(Mutex::new(group.agent_command_admins.clone())),
         };
+        update_group_noise_filter(&group.group_id, group.noise_filter.clone());
         let _ws_log = base_url_for_log(&runtime.napcat.base_url);
         debug_log!(
             "spawn napcat ws: group_id={} audit_group_id={:?} base_url={} token_present={}",
@@ -74,9 +80,14 @@ pub fn spawn_napcat_drivers(handle: &EngineHandle, config: &AppConfig) -> Result
             .or_default()
             .push(runtime);
     }
+    let mut ws_endpoints = Vec::new();
     for (base_url, runtimes) in runtimes_by_base {
         let bus_rx = handle.subscribe();
-        spawn_napcat_ws(handle.cmd_tx.clone(), bus_rx, base_url, runtimes);
+        if let Some((endpoint, _handle)) =
+            spawn_napcat_ws_checked(handle.cmd_tx.clone(), bus_rx, base_url, runtimes).await?
+        {
+            ws_endpoints.push(endpoint);
+        }
     }
     debug_log!("spawn media fetcher");
     spawn_media_fetcher(
@@ -100,6 +111,7 @@ pub fn spawn_napcat_drivers(handle: &EngineHandle, config: &AppConfig) -> Result
     let mut max_images_per_post_by_group = HashMap::new();
     let mut individual_images_by_group = HashMap::new();
     let mut watermark_text_by_group = HashMap::new();
+    let mut render_style_by_group = HashMap::new();
     for group in &config.groups {
         max_queue_by_group.insert(
             group.group_id.clone(),
@@ -113,12 +125,14 @@ pub fn spawn_napcat_drivers(handle: &EngineHandle, config: &AppConfig) -> Result
         if let Some(text) = group.watermark_text.clone() {
             watermark_text_by_group.insert(group.group_id.clone(), text);
         }
+        render_style_by_group.insert(group.group_id.clone(), group.render_style.clone());
     }
     debug_log!("spawn renderer");
     let renderer_config = RendererRuntimeConfig {
         napcat_by_group: napcat_by_group.clone(),
         default_napcat: config.fallback_napcat.clone(),
         watermark_text_by_group,
+        render_style_by_group,
         ..RendererRuntimeConfig::default()
     };
     spawn_renderer(handle.cmd_tx.clone(), handle.subscribe(), renderer_config)?;
@@ -142,7 +156,7 @@ pub fn spawn_napcat_drivers(handle: &EngineHandle, config: &AppConfig) -> Result
         runtime.default_napcat.is_some()
     );
     spawn_qzone_sender(handle.cmd_tx.clone(), handle.subscribe(), runtime);
-    Ok(())
+    Ok(ws_endpoints)
 }
 
 #[cfg(debug_assertions)]

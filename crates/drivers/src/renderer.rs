@@ -13,6 +13,9 @@ use crate::blob_cache::{self, CacheKind, CacheRetention};
 use crate::napcat::{
     NapCatConfig, extract_message_lite, napcat_account_for_group, napcat_ws_request,
 };
+use crate::render_style::{
+    DEFAULT_CANVAS_WIDTH_PX, RenderStyleConfig, ResolvedRenderPalette, mix_color, with_alpha,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use oqqwall_rust_core::decide::builder::build_draft_for_post;
@@ -31,13 +34,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use skia_safe::canvas::SrcRectConstraint;
 use skia_safe::font_style::{Slant, Weight, Width};
+use skia_safe::gradient_shader::{self, GradientShaderColors};
 use skia_safe::textlayout::{
     FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextStyle, TypefaceFontProvider,
 };
 use skia_safe::utils::OrderedFontMgr;
 use skia_safe::{
-    Canvas, ClipOp, Color4f, Data, EncodedImageFormat, FontStyle, Image, Paint, PathBuilder, RRect,
-    Rect, SamplingOptions, Typeface, image_filters,
+    Canvas, ClipOp, Color4f, Data, EncodedImageFormat, FontStyle, Image, Paint, PathBuilder, Point,
+    RRect, Rect, SamplingOptions, TileMode, Typeface, image_filters,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc};
@@ -72,6 +76,43 @@ const REQUIRED_RES_FILES: &[&str] = &[
     "emoji_png/apple_color_emoji/metadata.json",
 ];
 static FONT_BYTES_CACHE: OnceLock<Vec<FontBytes>> = OnceLock::new();
+static GROUP_RENDER_STYLES: OnceLock<Mutex<HashMap<String, RenderStyleConfig>>> = OnceLock::new();
+static GROUP_WATERMARK_TEXTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn group_render_styles() -> &'static Mutex<HashMap<String, RenderStyleConfig>> {
+    GROUP_RENDER_STYLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn group_watermark_texts() -> &'static Mutex<HashMap<String, String>> {
+    GROUP_WATERMARK_TEXTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 热更新指定分组的渲染图样式，立即对后续渲染与重渲染生效。
+pub fn update_group_render_style(group_id: &str, style: RenderStyleConfig) {
+    let mut guard = group_render_styles()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    guard.insert(group_id.to_string(), style.normalized());
+}
+
+/// 热更新指定分组的渲染水印文本，传 None 或空白表示清空水印。
+pub fn update_group_watermark_text(group_id: &str, watermark_text: Option<String>) {
+    let mut guard = group_watermark_texts()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    match watermark_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => {
+            guard.insert(group_id.to_string(), text.to_string());
+        }
+        None => {
+            guard.remove(group_id);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RendererRuntimeConfig {
@@ -81,6 +122,8 @@ pub struct RendererRuntimeConfig {
     pub napcat_by_group: HashMap<String, NapCatConfig>,
     pub default_napcat: Option<NapCatConfig>,
     pub watermark_text_by_group: HashMap<String, String>,
+    pub render_style_by_group: HashMap<String, RenderStyleConfig>,
+    pub use_live_style_registry: bool,
 }
 
 impl Default for RendererRuntimeConfig {
@@ -90,11 +133,13 @@ impl Default for RendererRuntimeConfig {
             .unwrap_or_else(|_| PathBuf::from("data/blobs"));
         Self {
             blob_root,
-            canvas_width_px: 384,
+            canvas_width_px: DEFAULT_CANVAS_WIDTH_PX,
             max_height_px: 2304,
             napcat_by_group: HashMap::new(),
             default_napcat: None,
             watermark_text_by_group: HashMap::new(),
+            render_style_by_group: HashMap::new(),
+            use_live_style_registry: false,
         }
     }
 }
@@ -145,6 +190,7 @@ impl From<RenderPreviewHeader> for HeaderInfo {
 enum BlockKind {
     Text {
         lines: Vec<InlineLine>,
+        is_comment: bool,
     },
     Image {
         image: Option<ResolvedImage>,
@@ -764,9 +810,16 @@ fn purge_avatar_for_post(state: &StateView, post_id: PostId) {
 pub fn spawn_renderer(
     cmd_tx: mpsc::Sender<Command>,
     bus_rx: broadcast::Receiver<oqqwall_rust_core::EventEnvelope>,
-    config: RendererRuntimeConfig,
+    mut config: RendererRuntimeConfig,
 ) -> Result<JoinHandle<()>, String> {
     validate_renderer_resources()?;
+    for (group_id, style) in &config.render_style_by_group {
+        update_group_render_style(group_id, style.clone());
+    }
+    for (group_id, text) in &config.watermark_text_by_group {
+        update_group_watermark_text(group_id, Some(text.clone()));
+    }
+    config.use_live_style_registry = true;
     let font_dir = resolve_font_dir();
     init_font_bytes_cache(&font_dir);
     let _ = emoji_png_store();
@@ -914,7 +967,12 @@ async fn handle_render_request(
         Some("image/png".to_string()),
     );
     let (path, size_bytes) =
-        persist_blob(&config.blob_root, "png", "png", blob_id, bytes.as_ref())?;
+        match persist_blob(&config.blob_root, "png", "png", blob_id, bytes.as_ref()) {
+            Ok(pair) => pair,
+            Err(err) => {
+                return send_render_failed(cmd_tx, post_id, attempt, err).await;
+            }
+        };
 
     send_event(
         cmd_tx,
@@ -1242,39 +1300,139 @@ fn extract_header(state: &StateView, post_id: PostId) -> HeaderInfo {
     }
 }
 
+fn resolve_effective_style(
+    header: &HeaderInfo,
+    config: &RendererRuntimeConfig,
+) -> (RenderStyleConfig, Option<String>) {
+    let style = if config.use_live_style_registry {
+        group_render_styles()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&header.group_id)
+            .cloned()
+            .or_else(|| config.render_style_by_group.get(&header.group_id).cloned())
+    } else {
+        config.render_style_by_group.get(&header.group_id).cloned()
+    }
+    .unwrap_or_else(|| RenderStyleConfig {
+        canvas_width_px: config.canvas_width_px,
+        ..RenderStyleConfig::default()
+    })
+    .normalized();
+
+    let watermark = if config.use_live_style_registry {
+        group_watermark_texts()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&header.group_id)
+            .cloned()
+            .or_else(|| {
+                config
+                    .watermark_text_by_group
+                    .get(&header.group_id)
+                    .cloned()
+            })
+    } else {
+        config
+            .watermark_text_by_group
+            .get(&header.group_id)
+            .cloned()
+    }
+    .map(|text| text.trim().to_string())
+    .filter(|text| !text.is_empty());
+
+    (style, watermark)
+}
+
 fn render_png(
     draft: &Draft,
     header: &HeaderInfo,
     image_sources: &RenderImageSources,
     config: &RendererRuntimeConfig,
 ) -> Result<Vec<u8>, String> {
-    let padding = 20u32;
-    let spacing_lg = 10u32;
-    let spacing_xxl = 20u32;
-    let bubble_pad_left = 8u32;
-    let bubble_pad_right = 8u32;
-    let bubble_pad_top = 6u32;
-    let bubble_pad_bottom = 6u32;
-    let font_size = 16u32;
-    let line_height = 21u32;
-    let face_size = 16u32;
-    let title_size = 32u32;
-    let meta_size = 12u32;
+    let (style, watermark_text) = resolve_effective_style(header, config);
+    let palette = style.resolve_palette();
+    let canvas_width_px = style.canvas_width_px;
+    let is_classic = palette.is_classic;
+
+    let outer_pad = if is_classic { 0u32 } else { 16u32 };
+    let card_pad = if is_classic { 20u32 } else { 24u32 };
+    let padding = outer_pad.saturating_add(card_pad);
+    let spacing_lg = if is_classic {
+        10u32
+    } else if palette.is_editorial_body {
+        14u32
+    } else {
+        12u32
+    };
+    let spacing_xxl = if is_classic { 20u32 } else { 20u32 };
+    let bubble_pad_left = if is_classic {
+        8u32
+    } else if palette.is_editorial_body {
+        0u32
+    } else {
+        13u32
+    };
+    let bubble_pad_right = if is_classic {
+        8u32
+    } else if palette.is_editorial_body {
+        0u32
+    } else {
+        13u32
+    };
+    let bubble_pad_top = if is_classic {
+        6u32
+    } else if palette.is_editorial_body {
+        0u32
+    } else {
+        11u32
+    };
+    let bubble_pad_bottom = if is_classic {
+        6u32
+    } else if palette.is_editorial_body {
+        0u32
+    } else {
+        5u32
+    };
+    let comment_pad_left = 14u32;
+    let comment_pad_right = 12u32;
+    let comment_pad_top = 11u32;
+    let comment_pad_bottom = 5u32;
+    let font_size = style.font_size;
+    let line_height = font_size.saturating_add(if is_classic { 5 } else { 10 });
+    let face_size = font_size;
+    let title_size = if is_classic { 32u32 } else { 18u32 };
+    let meta_size = if is_classic { 12u32 } else { 11u32 };
     let font_weight_title = 600u32;
     let font_weight_body = 400u32;
-    let header_gap = 10u32;
-    let avatar_size = 50u32;
-    let radius_lg = 12u32;
-    let card_padding = 8u32;
+    let header_gap = if is_classic { 12u32 } else { 13u32 };
+    let avatar_size = if is_classic { 50u32 } else { 42u32 };
+    let radius_lg = if is_classic {
+        12u32
+    } else {
+        style.card_radius.min(10)
+    };
+    let card_radius = style.card_radius;
+    let card_padding = 10u32;
     let card_line_height = 18u32;
     let card_icon_size = 24u32;
     let card_icon_gap = 8u32;
-    let file_padding = 7u32;
+    let file_padding = 8u32;
     let file_line_height = 18u32;
     let file_meta_height = 14u32;
     let file_meta_gap = 2u32;
     let file_icon_size = 40u32;
     let file_icon_gap = 6u32;
+    let accent_bar_h = if !is_classic && style.show_accent_bar {
+        2u32
+    } else {
+        0u32
+    };
+    let footer_height = if !is_classic && style.show_footer {
+        40u32
+    } else {
+        0u32
+    };
     let font_dir = resolve_font_dir();
     let font_collection = build_font_collection(&font_dir);
     let mut text_measurer = TextMeasurer::new(font_collection.clone());
@@ -1282,22 +1440,25 @@ fn render_png(
 
     let scale = 4u32;
     debug_log!(
-        "render start: blocks={} canvas_width={} max_height={} scale={}",
+        "render start: blocks={} canvas_width={} max_height={} scale={} preset={}",
         draft.blocks.len(),
-        config.canvas_width_px,
+        canvas_width_px,
         config.max_height_px,
-        scale
+        scale,
+        style.preset
     );
-    let content_width = config
-        .canvas_width_px
-        .saturating_sub(padding.saturating_mul(2));
+    let content_width = canvas_width_px.saturating_sub(padding.saturating_mul(2));
     let header_x = padding;
-    let header_y = padding;
+    let header_y = padding.saturating_add(accent_bar_h);
     let header_text_x = header_x + avatar_size + header_gap;
     let header_text_width = content_width.saturating_sub(avatar_size + header_gap);
 
     let title_text = if header.is_anonymous {
-        "匿名".to_string()
+        if is_classic {
+            "匿名".to_string()
+        } else {
+            "匿名投稿".to_string()
+        }
     } else {
         header.sender_name.clone().unwrap_or_else(|| {
             if header.user_id == "unknown" {
@@ -1307,16 +1468,30 @@ fn render_png(
             }
         })
     };
+    let badge_text = if !is_classic && style.show_header_badge {
+        Some(if header.is_anonymous {
+            "匿名"
+        } else {
+            "实名"
+        })
+    } else {
+        None
+    };
+    let badge_reserve = if badge_text.is_some() { 48u32 } else { 0u32 };
     let title_text = truncate_text(
         &title_text,
-        header_text_width,
+        header_text_width.saturating_sub(badge_reserve).max(40),
         title_size,
         font_weight_title,
         &mut text_measurer,
         &emoji_cache,
     );
     let meta_text = if header.is_anonymous {
-        String::new()
+        if is_classic {
+            String::new()
+        } else {
+            "ANONYMOUS".to_string()
+        }
     } else {
         let meta_source = if header.user_id == "unknown" {
             header.post_id_hex.clone()
@@ -1338,11 +1513,16 @@ fn render_png(
         meta_text,
         header_text_width
     );
-    let title_y = header_y + title_size;
-    let meta_y = title_y + meta_size + 4;
-    let header_height = avatar_size.max(meta_y + meta_size - header_y);
+    let title_y = if is_classic {
+        header_y + title_size
+    } else {
+        header_y + title_size + 1
+    };
+    let meta_y = title_y + meta_size + if is_classic { 4 } else { 7 };
+    let header_height = avatar_size.max(meta_y + 3 - header_y);
+    let header_divider_gap = if is_classic { 0u32 } else { 18u32 };
 
-    let mut cursor_y = header_y + header_height + spacing_xxl;
+    let mut cursor_y = header_y + header_height + header_divider_gap + spacing_xxl;
     let mut blocks = Vec::new();
 
     for (block_idx, block) in draft.blocks.iter().enumerate() {
@@ -1355,9 +1535,23 @@ fn render_png(
                 } else {
                     text.as_str()
                 };
-                let max_text_w = content_width
-                    .saturating_sub(bubble_pad_left + bubble_pad_right)
-                    .max(1);
+                let is_comment = !is_classic && text.starts_with("[评论] ");
+                let (pad_l, pad_r, pad_t, pad_b) = if is_comment {
+                    (
+                        comment_pad_left,
+                        comment_pad_right,
+                        comment_pad_top,
+                        comment_pad_bottom,
+                    )
+                } else {
+                    (
+                        bubble_pad_left,
+                        bubble_pad_right,
+                        bubble_pad_top,
+                        bubble_pad_bottom,
+                    )
+                };
+                let max_text_w = content_width.saturating_sub(pad_l + pad_r).max(1);
                 let lines = wrap_inline_text(
                     text,
                     max_text_w,
@@ -1371,16 +1565,18 @@ fn render_png(
                 for line in &lines {
                     max_line_w = max_line_w.max(line.width);
                 }
-                let bubble_w = (max_line_w + bubble_pad_left + bubble_pad_right)
-                    .min(content_width)
-                    .max(1);
-                let height = bubble_pad_top + bubble_pad_bottom + line_height * lines.len() as u32;
+                let bubble_w = if is_comment || palette.is_editorial_body {
+                    content_width
+                } else {
+                    (max_line_w + pad_l + pad_r).min(content_width).max(1)
+                };
+                let height = pad_t + pad_b + line_height * lines.len() as u32;
                 BlockLayout {
                     x: padding,
                     y: cursor_y,
                     width: bubble_w,
                     height,
-                    kind: BlockKind::Text { lines },
+                    kind: BlockKind::Text { lines, is_comment },
                 }
             }
             DraftBlock::Attachment {
@@ -1399,8 +1595,12 @@ fn render_png(
                     .and_then(|value| value.clone());
                 match *kind {
                     oqqwall_rust_core::MediaKind::Image | oqqwall_rust_core::MediaKind::Sticker => {
-                        let max_width = (content_width / 2).max(1);
-                        let max_height = 300u32;
+                        let max_width = if is_classic {
+                            (content_width / 2).max(1)
+                        } else {
+                            (content_width.saturating_mul(76) / 100).max(1)
+                        };
+                        let max_height = if is_classic { 300u32 } else { 360u32 };
                         let (width, height) = match image
                             .and_then(|img| img.width.zip(img.height))
                             .filter(|(w, h)| *w > 0 && *h > 0)
@@ -1483,9 +1683,13 @@ fn render_png(
                         }
                     }
                     _ => {
-                        let width = content_width.min(320).max(1);
+                        let width = if is_classic {
+                            content_width.min(320).max(1)
+                        } else {
+                            content_width.max(1)
+                        };
                         let height = if matches!(*kind, oqqwall_rust_core::MediaKind::Video) {
-                            (width.saturating_mul(9) / 16).clamp(120, 300)
+                            (width.saturating_mul(9) / 16).clamp(132, 260)
                         } else {
                             90u32
                         };
@@ -1734,7 +1938,10 @@ fn render_png(
             }
         };
         match &layout.kind {
-            BlockKind::Text { lines: _lines } => {
+            BlockKind::Text {
+                lines: _lines,
+                is_comment: _,
+            } => {
                 debug_log!(
                     "layout block: idx={} kind=text width={} height={} lines={}",
                     block_idx,
@@ -1860,7 +2067,10 @@ fn render_png(
                     y: cursor_y,
                     width: bubble_w,
                     height: trunc_height,
-                    kind: BlockKind::Text { lines: trunc_lines },
+                    kind: BlockKind::Text {
+                        lines: trunc_lines,
+                        is_comment: false,
+                    },
                 });
                 cursor_y = cursor_y
                     .saturating_add(trunc_height)
@@ -1880,17 +2090,24 @@ fn render_png(
     }
 
     let canvas_bottom = if blocks.is_empty() {
-        header_y + header_height + spacing_xxl
+        header_y + header_height + header_divider_gap + spacing_xxl
     } else {
         cursor_y
     };
-    let canvas_height = canvas_bottom.saturating_add(padding);
+    let canvas_height = canvas_bottom
+        .saturating_add(footer_height)
+        .saturating_add(padding);
+    let min_height = if is_classic {
+        canvas_width_px
+    } else {
+        canvas_width_px.saturating_mul(62) / 100
+    };
     let background_height = canvas_height
-        .max(config.canvas_width_px)
+        .max(min_height)
         .min(config.max_height_px)
         .max(1);
 
-    let output_width = config.canvas_width_px.saturating_mul(scale);
+    let output_width = canvas_width_px.saturating_mul(scale);
     let output_height = background_height.saturating_mul(scale);
     debug_log!(
         "render canvas: background_height={} output={}x{}",
@@ -1905,25 +2122,70 @@ fn render_png(
     let canvas = surface.canvas();
     canvas.scale((scale as f32, scale as f32));
 
-    let color_bg = color_from_hex(0xF2F2F2);
-    let color_white = Color4f::new(1.0, 1.0, 1.0, 1.0);
-    let color_border = color_from_hex(0xE0E0E0);
-    let color_text = Color4f::new(0.0, 0.0, 0.0, 1.0);
-    let color_meta = color_from_hex(0x666666);
-    let color_muted = color_from_hex(0x888888);
+    let color_bg = palette.bg_start;
+    let color_white = palette.bubble_bg;
+    let color_border = palette.border;
+    let color_text = palette.text;
+    let color_meta = palette.meta;
+    let color_muted = palette.muted;
 
-    let mut bg_paint = Paint::default();
-    bg_paint.set_color4f(color_bg, None);
-    bg_paint.set_anti_alias(true);
-    canvas.draw_rect(
-        Rect::from_xywh(
-            0.0,
-            0.0,
-            config.canvas_width_px as f32,
-            background_height as f32,
-        ),
-        &bg_paint,
+    draw_canvas_backdrop(
+        canvas,
+        canvas_width_px as f32,
+        background_height as f32,
+        &palette,
     );
+
+    if !is_classic {
+        let card_rect = Rect::from_xywh(
+            outer_pad as f32,
+            outer_pad as f32,
+            canvas_width_px.saturating_sub(outer_pad * 2) as f32,
+            background_height.saturating_sub(outer_pad * 2).max(1) as f32,
+        );
+        let card_rr = RRect::new_rect_xy(card_rect, card_radius as f32, card_radius as f32);
+        // 极轻纸张贴合阴影，克制干净不脏不糊。
+        draw_shadowed_rrect(
+            canvas,
+            card_rr,
+            9.0,
+            if palette.is_dark { 0.34 } else { 0.045 },
+        );
+        draw_shadowed_rrect(
+            canvas,
+            card_rr,
+            2.0,
+            if palette.is_dark { 0.22 } else { 0.025 },
+        );
+
+        let mut card_paint = Paint::default();
+        card_paint.set_color4f(palette.card_bg, None);
+        card_paint.set_anti_alias(true);
+        canvas.draw_rrect(card_rr, &card_paint);
+
+        if style.show_accent_bar && accent_bar_h > 0 {
+            canvas.save();
+            canvas.clip_rrect(card_rr, ClipOp::Intersect, true);
+            let bar_rect = Rect::from_xywh(
+                card_rect.left,
+                card_rect.top,
+                card_rect.width(),
+                accent_bar_h as f32,
+            );
+            let mut bar_paint = Paint::default();
+            bar_paint.set_anti_alias(true);
+            bar_paint.set_color4f(palette.accent, None);
+            canvas.draw_rect(bar_rect, &bar_paint);
+            canvas.restore();
+        }
+
+        let mut card_border = Paint::default();
+        card_border.set_color4f(palette.border, None);
+        card_border.set_style(skia_safe::paint::Style::Stroke);
+        card_border.set_stroke_width(0.75);
+        card_border.set_anti_alias(true);
+        canvas.draw_rrect(card_rr, &card_border);
+    }
 
     let avatar_rect = Rect::from_xywh(
         header_x as f32,
@@ -1936,25 +2198,36 @@ fn render_png(
         avatar_size as f32 / 2.0,
         avatar_size as f32 / 2.0,
     );
-    draw_shadowed_rrect(canvas, avatar_rr, 4.0, 0.30);
+    if is_classic {
+        draw_shadowed_rrect(canvas, avatar_rr, 4.0, 0.18);
+    }
     let mut avatar_bg = Paint::default();
-    avatar_bg.set_color4f(color_white, None);
+    avatar_bg.set_color4f(palette.card_bg, None);
     avatar_bg.set_anti_alias(true);
     canvas.draw_rrect(avatar_rr, &avatar_bg);
-    let mut avatar_border = Paint::default();
-    avatar_border.set_color4f(color_border, None);
-    avatar_border.set_style(skia_safe::paint::Style::Stroke);
-    avatar_border.set_stroke_width(1.0);
-    avatar_border.set_anti_alias(true);
-    canvas.draw_rrect(avatar_rr, &avatar_border);
 
     if let Some(avatar) = image_sources.avatar.as_ref().filter(|img| img.has_bytes()) {
         if let Some(image) = decode_image(avatar) {
             draw_image_cover_rounded(canvas, &image, avatar_rect, avatar_size as f32 / 2.0);
         }
     }
+    let mut avatar_border = Paint::default();
+    avatar_border.set_color4f(
+        if is_classic {
+            color_border
+        } else if palette.is_dark {
+            Color4f::new(1.0, 1.0, 1.0, 0.14)
+        } else {
+            Color4f::new(0.0, 0.0, 0.0, 0.09)
+        },
+        None,
+    );
+    avatar_border.set_style(skia_safe::paint::Style::Stroke);
+    avatar_border.set_stroke_width(if is_classic { 1.0 } else { 0.75 });
+    avatar_border.set_anti_alias(true);
+    canvas.draw_rrect(avatar_rr, &avatar_border);
 
-    let title_baseline = if header.is_anonymous {
+    let title_baseline = if is_classic && header.is_anonymous {
         let center_y = header_y as f32 + avatar_size as f32 / 2.0;
         if let Some((_, metrics)) = build_line_paragraph(
             &font_collection,
@@ -1982,17 +2255,70 @@ fn render_png(
         font_weight_title,
         color_text,
     );
-    draw_text_line(
-        canvas,
-        &font_collection,
-        &mut emoji_cache,
-        &meta_text,
-        header_text_x as f32,
-        meta_y as f32,
-        meta_size,
-        font_weight_body,
-        color_meta,
-    );
+
+    if let Some(badge) = badge_text {
+        // 极简建筑细框身份印记：去彩色药丸胶囊感，克制安静、高端刊物风。
+        let badge_font = 10u32;
+        let badge_h = 20.0f32;
+        let badge_pad_x = 9.0f32;
+        let badge_text_color = if header.is_anonymous {
+            palette.meta
+        } else {
+            mix_color(palette.text, palette.meta, 0.35)
+        };
+        if let Some((paragraph, metrics)) =
+            build_line_paragraph(&font_collection, badge, badge_font, 500, badge_text_color)
+        {
+            let badge_w = (metrics.width + badge_pad_x * 2.0).max(38.0);
+            let badge_x = (padding + content_width) as f32 - badge_w;
+            let badge_y = header_y as f32 + (avatar_size as f32 - badge_h) * 0.5;
+            let badge_rect = Rect::from_xywh(badge_x, badge_y, badge_w, badge_h);
+            let badge_rr = RRect::new_rect_xy(badge_rect, 3.5, 3.5);
+
+            let mut badge_bg = Paint::default();
+            badge_bg.set_color4f(palette.badge_bg, None);
+            badge_bg.set_anti_alias(true);
+            canvas.draw_rrect(badge_rr, &badge_bg);
+
+            let mut badge_border = Paint::default();
+            badge_border.set_color4f(palette.badge_border, None);
+            badge_border.set_style(skia_safe::paint::Style::Stroke);
+            badge_border.set_stroke_width(0.75);
+            badge_border.set_anti_alias(true);
+            canvas.draw_rrect(badge_rr, &badge_border);
+
+            let baseline = center_baseline(badge_y + badge_h * 0.5, &metrics);
+            let tx = badge_x + (badge_w - metrics.width) * 0.5;
+            paragraph.paint(canvas, (tx, baseline - metrics.baseline));
+        }
+    }
+
+    if !meta_text.is_empty() {
+        draw_text_line(
+            canvas,
+            &font_collection,
+            &mut emoji_cache,
+            &meta_text,
+            header_text_x as f32,
+            meta_y as f32,
+            meta_size,
+            font_weight_body,
+            color_meta,
+        );
+    }
+
+    if !is_classic {
+        let divider_y = (header_y + header_height + header_divider_gap) as f32;
+        let mut divider_paint = Paint::default();
+        divider_paint.set_color4f(palette.divider, None);
+        divider_paint.set_stroke_width(0.75);
+        divider_paint.set_anti_alias(true);
+        canvas.draw_line(
+            (padding as f32, divider_y),
+            ((padding + content_width) as f32, divider_y),
+            &divider_paint,
+        );
+    }
 
     let mut face_cache: HashMap<String, ResolvedImage> = HashMap::new();
     let mut face_image_cache: HashMap<String, Option<Image>> = HashMap::new();
@@ -2000,29 +2326,57 @@ fn render_png(
 
     for block in blocks {
         match block.kind {
-            BlockKind::Text { lines } => {
+            BlockKind::Text { lines, is_comment } => {
                 let rect = Rect::from_xywh(
                     block.x as f32,
                     block.y as f32,
                     block.width as f32,
                     block.height as f32,
                 );
-                let rr = RRect::new_rect_xy(rect, radius_lg as f32, radius_lg as f32);
-                draw_shadowed_rrect(canvas, rr, 2.0, 0.10);
+                if is_comment {
+                    // 编者按 / 审核备注：极简左竖线 + 极轻底色，无厚重边框与阴影。
+                    let comment_rr = RRect::new_rect_xy(rect, 4.0, 4.0);
+                    let mut bg_paint = Paint::default();
+                    bg_paint.set_color4f(palette.comment_bg, None);
+                    bg_paint.set_anti_alias(true);
+                    canvas.draw_rrect(comment_rr, &bg_paint);
 
-                let mut bubble_bg = Paint::default();
-                bubble_bg.set_color4f(color_white, None);
-                bubble_bg.set_anti_alias(true);
-                canvas.draw_rrect(rr, &bubble_bg);
-                let mut bubble_border = Paint::default();
-                bubble_border.set_color4f(color_border, None);
-                bubble_border.set_style(skia_safe::paint::Style::Stroke);
-                bubble_border.set_stroke_width(1.0);
-                bubble_border.set_anti_alias(true);
-                canvas.draw_rrect(rr, &bubble_border);
+                    let bar_rect = Rect::from_xywh(
+                        block.x as f32,
+                        block.y as f32 + 2.0,
+                        2.0,
+                        (block.height as f32 - 4.0).max(8.0),
+                    );
+                    let bar_rr = RRect::new_rect_xy(bar_rect, 1.0, 1.0);
+                    let mut bar_paint = Paint::default();
+                    bar_paint.set_color4f(palette.comment_border, None);
+                    bar_paint.set_anti_alias(true);
+                    canvas.draw_rrect(bar_rr, &bar_paint);
+                } else if is_classic || !palette.is_editorial_body {
+                    let rr = RRect::new_rect_xy(rect, radius_lg as f32, radius_lg as f32);
+                    if is_classic {
+                        draw_shadowed_rrect(canvas, rr, 2.0, 0.10);
+                    }
+                    let mut bubble_bg = Paint::default();
+                    bubble_bg.set_color4f(color_white, None);
+                    bubble_bg.set_anti_alias(true);
+                    canvas.draw_rrect(rr, &bubble_bg);
 
-                let line_x = block.x + bubble_pad_left;
-                let line_y = block.y + bubble_pad_top + font_size;
+                    let mut bubble_border = Paint::default();
+                    bubble_border.set_color4f(color_border, None);
+                    bubble_border.set_style(skia_safe::paint::Style::Stroke);
+                    bubble_border.set_stroke_width(if is_classic { 1.0 } else { 0.75 });
+                    bubble_border.set_anti_alias(true);
+                    canvas.draw_rrect(rr, &bubble_border);
+                }
+
+                let (pad_l, pad_t) = if is_comment {
+                    (comment_pad_left, comment_pad_top)
+                } else {
+                    (bubble_pad_left, bubble_pad_top)
+                };
+                let line_x = block.x + pad_l;
+                let line_y = block.y + pad_t + font_size;
                 for (idx, line) in lines.iter().enumerate() {
                     let baseline_y = line_y + line_height.saturating_mul(idx as u32);
                     let mut cursor_x = line_x;
@@ -2138,27 +2492,28 @@ fn render_png(
                     block.width as f32,
                     block.height as f32,
                 );
-                let rr = RRect::new_rect_xy(rect, radius_lg as f32, radius_lg as f32);
-                draw_shadowed_rrect(canvas, rr, 3.0, 0.20);
+                let img_radius = if is_classic {
+                    radius_lg as f32
+                } else {
+                    (card_radius as f32).min(8.0)
+                };
+                let rr = RRect::new_rect_xy(rect, img_radius, img_radius);
+                if is_classic {
+                    draw_shadowed_rrect(canvas, rr, 3.0, 0.20);
+                }
 
                 let mut img_bg = Paint::default();
                 img_bg.set_color4f(color_white, None);
                 img_bg.set_anti_alias(true);
                 canvas.draw_rrect(rr, &img_bg);
-                let mut img_border = Paint::default();
-                img_border.set_color4f(color_border, None);
-                img_border.set_style(skia_safe::paint::Style::Stroke);
-                img_border.set_stroke_width(1.0);
-                img_border.set_anti_alias(true);
-                canvas.draw_rrect(rr, &img_border);
 
                 if let Some(img) = image.as_ref().filter(|img| img.has_bytes()) {
                     if let Some(decoded) = decode_image(img) {
-                        draw_image_cover_rounded(canvas, &decoded, rect, radius_lg as f32);
+                        draw_image_cover_rounded(canvas, &decoded, rect, img_radius);
                     }
                 } else {
-                    let text_x = block.x + bubble_pad_left;
-                    let text_y = block.y + bubble_pad_top + font_size;
+                    let text_x = block.x + 12;
+                    let text_y = block.y + 10 + font_size;
                     draw_text_line(
                         canvas,
                         &font_collection,
@@ -2171,6 +2526,12 @@ fn render_png(
                         color_muted,
                     );
                 }
+                let mut img_border = Paint::default();
+                img_border.set_color4f(color_border, None);
+                img_border.set_style(skia_safe::paint::Style::Stroke);
+                img_border.set_stroke_width(if is_classic { 1.0 } else { 0.75 });
+                img_border.set_anti_alias(true);
+                canvas.draw_rrect(rr, &img_border);
             }
             BlockKind::MediaCard {
                 lines,
@@ -2183,50 +2544,127 @@ fn render_png(
                     block.width as f32,
                     block.height as f32,
                 );
-                let rr = RRect::new_rect_xy(rect, radius_lg as f32, radius_lg as f32);
+                let media_radius = if is_classic {
+                    radius_lg as f32
+                } else {
+                    (card_radius as f32).min(8.0)
+                };
+                let rr = RRect::new_rect_xy(rect, media_radius, media_radius);
                 if matches!(media_kind, oqqwall_rust_core::MediaKind::Video) {
-                    draw_shadowed_rrect(canvas, rr, 3.0, 0.20);
+                    if is_classic {
+                        draw_shadowed_rrect(canvas, rr, 3.0, 0.20);
+                    }
 
+                    canvas.save();
+                    canvas.clip_rrect(rr, ClipOp::Intersect, true);
+
+                    // 影院哑光炭黑微渐变画幅
                     let mut video_bg = Paint::default();
-                    video_bg.set_color4f(color_from_hex(0x262626), None);
                     video_bg.set_anti_alias(true);
-                    canvas.draw_rrect(rr, &video_bg);
+                    if let Some(shader) = gradient_shader::linear(
+                        (
+                            Point::new(rect.left, rect.top),
+                            Point::new(rect.left, rect.bottom),
+                        ),
+                        GradientShaderColors::Colors(&[
+                            color_from_hex(0x202227).to_color(),
+                            color_from_hex(0x111317).to_color(),
+                        ]),
+                        None,
+                        TileMode::Clamp,
+                        None,
+                        None,
+                    ) {
+                        video_bg.set_shader(shader);
+                    } else {
+                        video_bg.set_color4f(color_from_hex(0x181A1F), None);
+                    }
+                    canvas.draw_rect(rect, &video_bg);
 
-                    let bottom_h = 26.0;
-                    let bottom_rect = Rect::from_xywh(
-                        block.x as f32,
-                        block.y as f32 + block.height as f32 - bottom_h,
-                        block.width as f32,
-                        bottom_h,
-                    );
-                    let mut controls_bg = Paint::default();
-                    controls_bg.set_color4f(Color4f::new(0.0, 0.0, 0.0, 0.25), None);
-                    controls_bg.set_anti_alias(true);
-                    canvas.draw_rect(bottom_rect, &controls_bg);
+                    // 居中克制的播放圆环与锐利三角
+                    let cx = rect.left + rect.width() * 0.5;
+                    let cy = rect.top + (rect.height() - 18.0) * 0.5;
+                    let mut ring_fill = Paint::default();
+                    ring_fill.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.10), None);
+                    ring_fill.set_anti_alias(true);
+                    canvas.draw_circle((cx, cy), 20.0, &ring_fill);
 
-                    let progress_y = block.y as f32 + block.height as f32 - 13.0;
-                    let mut progress = Paint::default();
-                    progress.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.35), None);
-                    progress.set_stroke_width(2.0);
-                    progress.set_anti_alias(true);
-                    canvas.draw_line(
-                        (block.x as f32 + 36.0, progress_y),
-                        (block.x as f32 + block.width as f32 - 18.0, progress_y),
-                        &progress,
-                    );
+                    let mut ring_stroke = Paint::default();
+                    ring_stroke.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.42), None);
+                    ring_stroke.set_style(skia_safe::paint::Style::Stroke);
+                    ring_stroke.set_stroke_width(1.0);
+                    ring_stroke.set_anti_alias(true);
+                    canvas.draw_circle((cx, cy), 20.0, &ring_stroke);
 
-                    let play_x = block.x as f32 + 18.0;
-                    let play_y = progress_y - 6.0;
                     let mut play = PathBuilder::new();
-                    play.move_to((play_x, play_y));
-                    play.line_to((play_x, play_y + 12.0));
-                    play.line_to((play_x + 10.0, play_y + 6.0));
+                    play.move_to((cx - 4.0, cy - 7.0));
+                    play.line_to((cx - 4.0, cy + 7.0));
+                    play.line_to((cx + 8.0, cy));
                     play.close();
                     let play = play.detach();
                     let mut play_paint = Paint::default();
-                    play_paint.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.65), None);
+                    play_paint.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.90), None);
                     play_paint.set_anti_alias(true);
                     canvas.draw_path(&play, &play_paint);
+
+                    // 右上角极简细框 VIDEO 微标
+                    if let Some((tag_p, tag_m)) = build_line_paragraph(
+                        &font_collection,
+                        "VIDEO",
+                        9,
+                        600,
+                        Color4f::new(1.0, 1.0, 1.0, 0.80),
+                    ) {
+                        let tw = (tag_m.width + 12.0).max(40.0);
+                        let th = 18.0f32;
+                        let tx_box = rect.right - tw - 10.0;
+                        let ty_box = rect.top + 10.0;
+                        let tag_rr =
+                            RRect::new_rect_xy(Rect::from_xywh(tx_box, ty_box, tw, th), 3.0, 3.0);
+                        let mut tag_bg = Paint::default();
+                        tag_bg.set_color4f(Color4f::new(0.0, 0.0, 0.0, 0.34), None);
+                        tag_bg.set_anti_alias(true);
+                        canvas.draw_rrect(tag_rr, &tag_bg);
+
+                        let mut tag_border = Paint::default();
+                        tag_border.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.22), None);
+                        tag_border.set_style(skia_safe::paint::Style::Stroke);
+                        tag_border.set_stroke_width(0.75);
+                        tag_border.set_anti_alias(true);
+                        canvas.draw_rrect(tag_rr, &tag_border);
+
+                        let baseline = center_baseline(ty_box + th * 0.5, &tag_m);
+                        tag_p.paint(
+                            canvas,
+                            (tx_box + (tw - tag_m.width) * 0.5, baseline - tag_m.baseline),
+                        );
+                    }
+
+                    // 底部极细进度轨
+                    let bar_y = rect.bottom - 14.0;
+                    let track_left = rect.left + 14.0;
+                    let track_right = rect.right - 14.0;
+                    let mut track = Paint::default();
+                    track.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.18), None);
+                    track.set_stroke_width(1.5);
+                    track.set_anti_alias(true);
+                    canvas.draw_line((track_left, bar_y), (track_right, bar_y), &track);
+
+                    let active_right = track_left + (track_right - track_left) * 0.28;
+                    let mut active_track = Paint::default();
+                    active_track.set_color4f(Color4f::new(1.0, 1.0, 1.0, 0.72), None);
+                    active_track.set_stroke_width(1.5);
+                    active_track.set_anti_alias(true);
+                    canvas.draw_line((track_left, bar_y), (active_right, bar_y), &active_track);
+
+                    canvas.restore();
+
+                    let mut video_border = Paint::default();
+                    video_border.set_color4f(color_border, None);
+                    video_border.set_style(skia_safe::paint::Style::Stroke);
+                    video_border.set_stroke_width(0.75);
+                    video_border.set_anti_alias(true);
+                    canvas.draw_rrect(rr, &video_border);
                 } else {
                     draw_shadowed_rrect(canvas, rr, 2.0, 0.10);
 
@@ -2409,17 +2847,17 @@ fn render_png(
                     block.width as f32,
                     block.height as f32,
                 );
-                let rr = RRect::new_rect_xy(rect, 4.0, 4.0);
+                let rr = RRect::new_rect_xy(rect, 6.0, 6.0);
                 let mut bg = Paint::default();
-                bg.set_color4f(color_from_hex(0xFAFAFA), None);
+                bg.set_color4f(mix_color(palette.card_bg, palette.bubble_bg, 0.65), None);
                 bg.set_anti_alias(true);
                 canvas.draw_rrect(rr, &bg);
                 let mut accent = Paint::default();
                 accent.set_color4f(
                     if missing {
-                        color_from_hex(0xC7C7CC)
+                        color_muted
                     } else {
-                        color_border
+                        with_alpha(palette.accent, 0.65)
                     },
                     None,
                 );
@@ -2455,7 +2893,7 @@ fn render_png(
                         baseline as f32,
                         meta_size,
                         font_weight_body,
-                        color_from_hex(0x333333),
+                        color_text,
                     );
                     baseline = baseline.saturating_add(card_line_height);
                 }
@@ -2675,7 +3113,7 @@ fn render_png(
                 let left = block.x + 2;
                 let top = title_y + file_meta_gap;
                 let mut accent = Paint::default();
-                accent.set_color4f(color_from_hex(0x71A1CC), None);
+                accent.set_color4f(palette.accent, None);
                 accent.set_anti_alias(true);
                 canvas.draw_rect(
                     Rect::from_xywh(
@@ -2722,20 +3160,60 @@ fn render_png(
         }
     }
 
-    if let Some(watermark_text) = config
-        .watermark_text_by_group
-        .get(&header.group_id)
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-    {
+    if !is_classic && style.show_footer {
+        // 刊物落款栏：极细发丝分割线 + 纯净文字，去装饰圆点。
+        let footer_top = background_height
+            .saturating_sub(outer_pad + card_pad + 22)
+            .max(header_y + header_height + 24);
+        let mut divider = Paint::default();
+        divider.set_color4f(palette.divider, None);
+        divider.set_stroke_width(0.75);
+        divider.set_anti_alias(true);
+        canvas.draw_line(
+            (padding as f32, footer_top as f32),
+            ((padding + content_width) as f32, footer_top as f32),
+            &divider,
+        );
+
+        let footer_label = if !style.footer_text.is_empty() {
+            style.footer_text.as_str()
+        } else if let Some(wm) = watermark_text.as_deref() {
+            wm
+        } else {
+            "OQQWall"
+        };
+        let footer_label = truncate_text(
+            footer_label,
+            content_width.saturating_sub(8),
+            11,
+            400,
+            &mut text_measurer,
+            &emoji_cache,
+        );
+        draw_text_line(
+            canvas,
+            &font_collection,
+            &mut emoji_cache,
+            &footer_label,
+            padding as f32,
+            footer_top as f32 + 21.0,
+            11,
+            400,
+            color_muted,
+        );
+    }
+
+    if let Some(watermark_text) = watermark_text.as_deref() {
         draw_watermark_layer(
             canvas,
             &font_collection,
             &mut emoji_cache,
             header,
-            config.canvas_width_px,
+            canvas_width_px,
             background_height,
             watermark_text,
+            &style,
+            &palette,
         );
     }
 
@@ -2778,6 +3256,34 @@ fn color_from_hex(hex: u32) -> Color4f {
     Color4f::new(r, g, b, 1.0)
 }
 
+fn draw_canvas_backdrop(canvas: &Canvas, width: f32, height: f32, palette: &ResolvedRenderPalette) {
+    let rect = Rect::from_xywh(0.0, 0.0, width, height);
+    let mut bg_paint = Paint::default();
+    bg_paint.set_anti_alias(true);
+    let has_gradient = !palette.is_classic
+        && ((palette.bg_start.r - palette.bg_end.r).abs() > 0.001
+            || (palette.bg_start.g - palette.bg_end.g).abs() > 0.001
+            || (palette.bg_start.b - palette.bg_end.b).abs() > 0.001);
+    if has_gradient {
+        if let Some(shader) = gradient_shader::linear(
+            (Point::new(0.0, 0.0), Point::new(0.0, height)),
+            GradientShaderColors::Colors(&[palette.bg_start.to_color(), palette.bg_end.to_color()]),
+            None,
+            TileMode::Clamp,
+            None,
+            None,
+        ) {
+            bg_paint.set_shader(shader);
+        } else {
+            bg_paint.set_color4f(palette.bg_start, None);
+        }
+    } else {
+        bg_paint.set_color4f(palette.bg_start, None);
+    }
+    canvas.draw_rect(rect, &bg_paint);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_watermark_layer(
     canvas: &Canvas,
     font_collection: &FontCollection,
@@ -2786,14 +3292,15 @@ fn draw_watermark_layer(
     width: u32,
     height: u32,
     text: &str,
+    style: &RenderStyleConfig,
+    palette: &ResolvedRenderPalette,
 ) {
-    let opacity = 0.12f32;
-    let angle = -24f32;
-    let font_size = 40u32;
+    let angle = style.watermark_angle;
+    let font_size = style.watermark_font_size;
     let font_weight = 400u32;
-    let tile = 320f32;
+    let tile = style.watermark_tile as f32;
     let jitter = 10f32;
-    let color = Color4f::new(0.0, 0.0, 0.0, opacity);
+    let color = palette.watermark_color;
 
     let mut rng = DeterministicRng::new(watermark_seed(header, text));
     let cols = ((width as f32) / tile).ceil().max(1.0) as i32 + 1;

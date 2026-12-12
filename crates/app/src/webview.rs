@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
@@ -9,7 +9,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use oqqwall_rust_core::draft::MediaReference;
+use oqqwall_rust_core::command::{GlobalAction, GlobalActionCommand};
+use oqqwall_rust_core::draft::{Draft, DraftBlock, MediaKind, MediaReference};
 use oqqwall_rust_core::state::{PostMeta, PostStage};
 use oqqwall_rust_core::{
     Command, Id128, ReviewAction, ReviewActionBatchCommand, ReviewActionCommand, StateView,
@@ -26,11 +27,17 @@ use crate::config::{
 };
 use crate::engine::EngineHandle;
 use oqqwall_rust_drivers::napcat::{
-    AgentCommandBlock, AgentCommandConfig, AgentCommandTrigger, TagValueMappingGroup,
-    UserNotificationSettings, UserNotificationTemplate, normalize_agent_command_config,
-    update_group_agent_command_admins, update_group_agent_commands,
-    update_group_user_notification_settings, validate_agent_command_config,
-    validate_agent_command_name,
+    AgentCommandBlock, AgentCommandConfig, AgentCommandTrigger, NoiseFilterConfig,
+    TagValueMappingGroup, UserNotificationSettings, UserNotificationTemplate,
+    normalize_agent_command_config, update_group_agent_command_admins, update_group_agent_commands,
+    update_group_global_shortcuts, update_group_noise_filter, update_group_quick_replies,
+    update_group_review_shortcuts, update_group_user_notification_settings,
+    validate_agent_command_config, validate_agent_command_name,
+};
+use oqqwall_rust_drivers::render_style::RenderStyleConfig;
+use oqqwall_rust_drivers::renderer::{
+    RenderPreviewHeader, RendererRuntimeConfig, render_preview_png, update_group_render_style,
+    update_group_watermark_text,
 };
 
 include!(concat!(env!("OUT_DIR"), "/webview_assets.rs"));
@@ -57,6 +64,7 @@ struct WebviewState {
     group_ids: Vec<String>,
     tz_offset_minutes: i32,
     session_ttl_sec: i64,
+    started_at: Instant,
 }
 
 #[derive(Clone)]
@@ -137,6 +145,8 @@ struct ListPostsQuery {
     only_error: Option<bool>,
     #[serde(default)]
     actionable_only: Option<bool>,
+    #[serde(default)]
+    noise_only: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -436,6 +446,10 @@ struct AppConfigGroupPayload {
     #[serde(default)]
     watermark_text: String,
     #[serde(default)]
+    render_style: RenderStyleConfig,
+    #[serde(default)]
+    noise_filter: NoiseFilterConfig,
+    #[serde(default)]
     friend_add_message: String,
     friend_request_window_sec: u32,
     #[serde(default = "default_true")]
@@ -486,14 +500,49 @@ struct ReviewFailure {
     reason: String,
 }
 
-pub fn spawn_webview(handle: &EngineHandle, config: &AppConfig) {
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    uptime_sec: u64,
+    groups: usize,
+    posts: usize,
+}
+
+#[derive(Serialize)]
+struct PostActionStatusResponse {
+    post_id: String,
+    status: &'static str,
+}
+
+#[derive(Deserialize)]
+struct RenderPreviewRequest {
+    #[serde(default)]
+    render_style: RenderStyleConfig,
+    #[serde(default)]
+    watermark_text: String,
+    #[serde(default)]
+    sample_text: String,
+    #[serde(default)]
+    comment_text: String,
+    #[serde(default)]
+    is_anonymous: bool,
+    #[serde(default)]
+    sender_name: String,
+    #[serde(default)]
+    user_id: String,
+}
+
+pub async fn spawn_webview(
+    handle: &EngineHandle,
+    config: &AppConfig,
+) -> Result<Option<String>, String> {
     if !config.webview_enabled {
         debug_log!("webview disabled by config");
-        return;
+        return Ok(None);
     }
     if config.webview_admins.is_empty() {
         debug_log!("webview disabled: no webview admins configured");
-        return;
+        return Ok(None);
     }
 
     let mut users: HashMap<String, Vec<WebviewAdminAccount>> = HashMap::new();
@@ -517,20 +566,28 @@ pub fn spawn_webview(handle: &EngineHandle, config: &AppConfig) {
             .collect(),
         tz_offset_minutes: config.tz_offset_minutes,
         session_ttl_sec: config.webview_session_ttl_sec,
+        started_at: Instant::now(),
     };
 
     let app = Router::new()
+        .route("/api/health", get(webview_health))
         .route("/auth/login", post(webview_login))
         .route("/auth/logout", post(webview_logout))
         .route("/auth/me", get(webview_me))
         .route("/api/stats", get(webview_get_stats))
         .route("/api/posts", get(webview_list_posts))
         .route("/api/posts/{post_id}", get(webview_get_post))
+        .route("/api/posts/{post_id}/withdraw", post(webview_withdraw_post))
+        .route("/api/posts/{post_id}/recall", post(webview_recall_post))
         .route("/api/blobs/{blob_id}", get(webview_get_blob))
         .route("/api/reviews/ids", get(webview_list_review_ids))
         .route(
             "/api/settings/config",
             get(webview_get_app_config_settings).post(webview_update_app_config_settings),
+        )
+        .route(
+            "/api/settings/render-preview",
+            post(webview_render_style_preview),
         )
         .route(
             "/api/settings/user-notifications",
@@ -547,19 +604,35 @@ pub fn spawn_webview(handle: &EngineHandle, config: &AppConfig) {
         .with_state(state);
 
     let bind_addr = format!("{}:{}", config.webview_host, config.webview_port);
+    let listener = tokio::net::TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|err| format!("WebView 监听地址 '{}' 绑定失败: {}", bind_addr, err))?;
+    debug_log!("webview started: {}", bind_addr);
+    let listen_display = bind_addr.clone();
     tokio::spawn(async move {
-        let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
-            Ok(listener) => listener,
-            Err(_err) => {
-                debug_log!("webview bind failed {}: {}", bind_addr, _err);
-                return;
-            }
-        };
-        debug_log!("webview started: {}", bind_addr);
-        if let Err(_err) = axum::serve(listener, app).await {
-            debug_log!("webview stopped: {}", _err);
+        if let Err(err) = axum::serve(listener, app).await {
+            eprintln!("WebView 服务异常停止 ({}): {}", bind_addr, err);
+            debug_log!("webview stopped: {}", err);
         }
     });
+    Ok(Some(listen_display))
+}
+
+async fn webview_health(State(state): State<WebviewState>) -> impl IntoResponse {
+    let posts = state
+        .state
+        .read()
+        .map(|guard| guard.posts.len())
+        .unwrap_or(0);
+    (
+        StatusCode::OK,
+        Json(HealthResponse {
+            status: "ok",
+            uptime_sec: state.started_at.elapsed().as_secs(),
+            groups: state.group_ids.len(),
+            posts,
+        }),
+    )
 }
 
 async fn webview_login(
@@ -620,6 +693,7 @@ async fn webview_login(
 
     let session_id = random_hex32();
     let expires_at = now + state.session_ttl_sec;
+    guard.sessions.retain(|_, session| session.expires_at > now);
     guard.sessions.insert(
         session_id.clone(),
         WebviewSession {
@@ -889,6 +963,13 @@ async fn webview_list_posts(
                 true
             }
         })
+        .filter(|(post_id, _)| {
+            if query.noise_only.unwrap_or(false) {
+                post_looks_like_noise(&guard, post_id)
+            } else {
+                true
+            }
+        })
         .filter(|(_, meta)| {
             query
                 .date_from_ms
@@ -1072,6 +1153,13 @@ async fn webview_list_review_ids(
                 true
             }
         })
+        .filter(|(post_id, _)| {
+            if query.noise_only.unwrap_or(false) {
+                post_looks_like_noise(&guard, post_id)
+            } else {
+                true
+            }
+        })
         .filter(|(_, meta)| {
             query
                 .date_from_ms
@@ -1168,7 +1256,7 @@ async fn webview_update_app_config_settings(
         Ok(root) => root,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", &err),
     };
-    refresh_runtime_agent_commands(&saved_root);
+    refresh_runtime_group_configs(&saved_root);
     (
         StatusCode::OK,
         Json(build_app_config_settings_response(&saved_root)),
@@ -1176,36 +1264,109 @@ async fn webview_update_app_config_settings(
         .into_response()
 }
 
-fn refresh_runtime_agent_commands(root: &Value) {
-    for (group_id, group_obj) in collect_config_group_objects(root) {
-        let commands = match parse_agent_commands(group_obj.get("agent_commands")) {
-            Ok(commands) => commands,
-            Err(_err) => {
-                debug_log!(
-                    "skip runtime agent_commands refresh: group_id={} err={}",
-                    group_id,
-                    _err
-                );
-                continue;
-            }
-        };
-        if let Err(_err) = update_group_agent_commands(&group_id, commands) {
-            debug_log!(
-                "runtime agent_commands refresh failed: group_id={} err={}",
-                group_id,
-                _err
-            );
+async fn webview_render_style_preview(
+    State(state): State<WebviewState>,
+    headers: HeaderMap,
+    Json(req): Json<RenderPreviewRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = authenticate_webview(&state, &headers) {
+        return resp;
+    }
+    let style = req.render_style.normalized();
+    let sample_text = if req.sample_text.trim().is_empty() {
+        "墙墙投稿！今天傍晚操场边的晚霞太绝了，有没有一起去散步或者打羽毛球的同学呀～\n顺便问一下教学楼三楼失物招领处几点关门？".to_string()
+    } else {
+        req.sample_text.trim().to_string()
+    };
+    let mut blocks = vec![DraftBlock::Paragraph { text: sample_text }];
+    if !req.comment_text.trim().is_empty() {
+        blocks.push(DraftBlock::Comment {
+            text: req.comment_text.trim().to_string(),
+        });
+    }
+    let draft = Draft { blocks };
+    let mut watermark_text_by_group = HashMap::new();
+    let wm = req.watermark_text.trim();
+    if !wm.is_empty() {
+        watermark_text_by_group.insert("preview".to_string(), wm.to_string());
+    }
+    let mut render_style_by_group = HashMap::new();
+    render_style_by_group.insert("preview".to_string(), style.clone());
+    let runtime_cfg = RendererRuntimeConfig {
+        canvas_width_px: style.canvas_width_px,
+        watermark_text_by_group,
+        render_style_by_group,
+        use_live_style_registry: false,
+        ..RendererRuntimeConfig::default()
+    };
+    let header = RenderPreviewHeader {
+        group_id: "preview".to_string(),
+        user_id: if req.user_id.trim().is_empty() {
+            "20260610".to_string()
+        } else {
+            req.user_id.trim().to_string()
+        },
+        post_id_hex: "00000000000000000000000000002026".to_string(),
+        sender_name: Some(if req.sender_name.trim().is_empty() {
+            "星苒同学".to_string()
+        } else {
+            req.sender_name.trim().to_string()
+        }),
+        is_anonymous: req.is_anonymous,
+    };
+    let rendered =
+        tokio::task::spawn_blocking(move || render_preview_png(&draft, header, &runtime_cfg)).await;
+    match rendered {
+        Ok(Ok(bytes)) => {
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            (StatusCode::OK, resp_headers, bytes).into_response()
         }
-        if let Err(_err) = update_group_agent_command_admins(
+        Ok(Err(err)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "RENDER_FAILED",
+            &format!("预览渲染失败: {}", err),
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "RENDER_FAILED",
+            &format!("预览渲染任务异常: {}", err),
+        ),
+    }
+}
+
+fn refresh_runtime_group_configs(root: &Value) {
+    for (group_id, group_obj) in collect_config_group_objects(root) {
+        if let Ok(commands) = parse_agent_commands(group_obj.get("agent_commands")) {
+            let _ = update_group_agent_commands(&group_id, commands);
+        }
+        let _ = update_group_agent_command_admins(
             &group_id,
             cfg_string_list(group_obj.get("agent_command_admins")),
-        ) {
-            debug_log!(
-                "runtime agent_command_admins refresh failed: group_id={} err={}",
-                group_id,
-                _err
-            );
-        }
+        );
+        let _ =
+            update_group_quick_replies(&group_id, cfg_string_map(group_obj.get("quick_replies")));
+        let _ = update_group_review_shortcuts(
+            &group_id,
+            cfg_string_map(group_obj.get("review_shortcuts")),
+        );
+        let _ = update_group_global_shortcuts(
+            &group_id,
+            cfg_string_map(group_obj.get("global_shortcuts")),
+        );
+        let noise_filter = group_obj
+            .get("noise_filter")
+            .and_then(|v| serde_json::from_value::<NoiseFilterConfig>(v.clone()).ok())
+            .unwrap_or_default();
+        update_group_noise_filter(&group_id, noise_filter);
+        let render_style = group_obj
+            .get("render_style")
+            .and_then(|v| serde_json::from_value::<RenderStyleConfig>(v.clone()).ok())
+            .map(|style| style.normalized())
+            .unwrap_or_default();
+        update_group_render_style(&group_id, render_style);
+        update_group_watermark_text(&group_id, cfg_string(group_obj.get("watermark_text")));
     }
 }
 
@@ -1446,6 +1607,15 @@ fn build_app_config_settings_response(root: &Value) -> AppConfigSettingsResponse
             individual_image_in_posts: cfg_bool(group_obj.get("individual_image_in_posts"))
                 .unwrap_or(true),
             watermark_text: cfg_string(group_obj.get("watermark_text")).unwrap_or_default(),
+            render_style: group_obj
+                .get("render_style")
+                .and_then(|v| serde_json::from_value::<RenderStyleConfig>(v.clone()).ok())
+                .map(|style| style.normalized())
+                .unwrap_or_default(),
+            noise_filter: group_obj
+                .get("noise_filter")
+                .and_then(|v| serde_json::from_value::<NoiseFilterConfig>(v.clone()).ok())
+                .unwrap_or_default(),
             friend_add_message: cfg_string(group_obj.get("friend_add_message"))
                 .unwrap_or_else(|| common.friend_add_message.clone()),
             friend_request_window_sec: cfg_u32(group_obj.get("friend_request_window_sec"))
@@ -1697,6 +1867,12 @@ fn apply_group_config_payload(
         payload.individual_image_in_posts,
     );
     set_string_field(obj, "watermark_text", &payload.watermark_text);
+    if let Ok(style_value) = serde_json::to_value(payload.render_style.normalized()) {
+        obj.insert("render_style".to_string(), style_value);
+    }
+    if let Ok(noise_value) = serde_json::to_value(&payload.noise_filter) {
+        obj.insert("noise_filter".to_string(), noise_value);
+    }
     set_string_field(obj, "friend_add_message", &payload.friend_add_message);
     set_u32_field(
         obj,
@@ -2430,6 +2606,153 @@ async fn webview_get_post(
         .into_response()
 }
 
+async fn webview_withdraw_post(
+    State(state): State<WebviewState>,
+    Path(post_id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let session = match authenticate_webview(&state, &headers) {
+        Ok(session) => session,
+        Err(resp) => return resp,
+    };
+    let Some(post_id) = parse_id128(&post_id) else {
+        return error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", "invalid post_id");
+    };
+    let allowed_groups = allowed_groups(&session.identity);
+    let (group_id, review_code) = {
+        let guard = match state.state.read() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                    "state unavailable",
+                );
+            }
+        };
+        let Some(meta) = guard.posts.get(&post_id) else {
+            return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "post not found");
+        };
+        if !can_access_group(allowed_groups.as_ref(), &meta.group_id) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "PERMISSION_DENIED",
+                "permission denied",
+            );
+        }
+        if !guard.external_code_by_post.contains_key(&post_id) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "NO_EXTERNAL_CODE",
+                "该稿件尚无外部编号，无法撤回说说",
+            );
+        }
+        let Some(review_code) = meta
+            .review_id
+            .and_then(|id| guard.reviews.get(&id).map(|review| review.review_code))
+        else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "NO_REVIEW_CODE",
+                "该稿件缺少内部审核编号，无法撤回",
+            );
+        };
+        (meta.group_id.clone(), review_code)
+    };
+    let cmd = Command::GlobalAction(GlobalActionCommand {
+        group_id,
+        action: GlobalAction::Withdraw { review_code },
+        operator_id: format!("webview:{}", session.identity.username),
+        now_ms: now_ms(),
+        tz_offset_minutes: state.tz_offset_minutes,
+    });
+    if state.cmd_tx.send(cmd).await.is_err() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "engine command channel closed",
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(PostActionStatusResponse {
+            post_id: id_to_string(post_id),
+            status: "withdraw_requested",
+        }),
+    )
+        .into_response()
+}
+
+async fn webview_recall_post(
+    State(state): State<WebviewState>,
+    Path(post_id): Path<String>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let session = match authenticate_webview(&state, &headers) {
+        Ok(session) => session,
+        Err(resp) => return resp,
+    };
+    let Some(post_id) = parse_id128(&post_id) else {
+        return error_response(StatusCode::BAD_REQUEST, "BAD_REQUEST", "invalid post_id");
+    };
+    let allowed_groups = allowed_groups(&session.identity);
+    let (group_id, review_code) = {
+        let guard = match state.state.read() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "INTERNAL",
+                    "state unavailable",
+                );
+            }
+        };
+        let Some(meta) = guard.posts.get(&post_id) else {
+            return error_response(StatusCode::NOT_FOUND, "NOT_FOUND", "post not found");
+        };
+        if !can_access_group(allowed_groups.as_ref(), &meta.group_id) {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "PERMISSION_DENIED",
+                "permission denied",
+            );
+        }
+        let Some(review_code) = meta
+            .review_id
+            .and_then(|id| guard.reviews.get(&id).map(|review| review.review_code))
+        else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "NO_REVIEW_CODE",
+                "该稿件尚无审核编号，无法撤销审核",
+            );
+        };
+        (meta.group_id.clone(), review_code)
+    };
+    let cmd = Command::GlobalAction(GlobalActionCommand {
+        group_id,
+        action: GlobalAction::Recall { review_code },
+        operator_id: format!("webview:{}", session.identity.username),
+        now_ms: now_ms(),
+        tz_offset_minutes: state.tz_offset_minutes,
+    });
+    if state.cmd_tx.send(cmd).await.is_err() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "engine command channel closed",
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(PostActionStatusResponse {
+            post_id: id_to_string(post_id),
+            status: "recall_requested",
+        }),
+    )
+        .into_response()
+}
+
 async fn webview_get_blob(
     State(state): State<WebviewState>,
     Path(blob_id): Path<String>,
@@ -3145,12 +3468,56 @@ fn sort_post_rows<'a>(
     });
 }
 
+fn post_looks_like_noise(snapshot: &StateView, post_id: &Id128) -> bool {
+    let Some(draft) = snapshot.drafts.get(post_id) else {
+        return true;
+    };
+    if draft.blocks.is_empty() {
+        return true;
+    }
+    let mut text_chars = 0usize;
+    let mut has_real_media = false;
+    let mut has_sticker_or_card_only = false;
+    for block in &draft.blocks {
+        match block {
+            DraftBlock::Paragraph { text } => {
+                let cleaned = text.trim();
+                text_chars = text_chars.saturating_add(cleaned.chars().count());
+            }
+            DraftBlock::Attachment { kind, .. } => match kind {
+                MediaKind::Sticker => has_sticker_or_card_only = true,
+                _ => has_real_media = true,
+            },
+            DraftBlock::JsonCard { .. } | DraftBlock::Poke => {
+                has_sticker_or_card_only = true;
+            }
+            DraftBlock::Forward { .. } => {
+                has_real_media = true;
+            }
+            DraftBlock::Reply { .. } | DraftBlock::Comment { .. } => {}
+        }
+    }
+    if has_real_media {
+        return false;
+    }
+    if text_chars == 0 {
+        return true;
+    }
+    if has_sticker_or_card_only && text_chars == 0 {
+        return true;
+    }
+    text_chars <= 12
+}
+
 fn post_keyword_matches(
     snapshot: &StateView,
     post_id: &Id128,
     meta: &PostMeta,
     keyword_lower: &str,
 ) -> bool {
+    let code_query = keyword_lower
+        .trim_start_matches('#')
+        .trim_start_matches('＃');
     if meta.group_id.to_ascii_lowercase().contains(keyword_lower) {
         return true;
     }
@@ -3162,19 +3529,21 @@ fn post_keyword_matches(
     {
         return true;
     }
-    if snapshot
-        .external_code_by_post
-        .get(post_id)
-        .map(|code| code.to_string().contains(keyword_lower))
-        .unwrap_or(false)
+    if !code_query.is_empty()
+        && snapshot
+            .external_code_by_post
+            .get(post_id)
+            .map(|code| code.to_string().contains(code_query))
+            .unwrap_or(false)
     {
         return true;
     }
-    if meta
-        .review_id
-        .and_then(|id| snapshot.reviews.get(&id).map(|review| review.review_code))
-        .map(|code| code.to_string().contains(keyword_lower))
-        .unwrap_or(false)
+    if !code_query.is_empty()
+        && meta
+            .review_id
+            .and_then(|id| snapshot.reviews.get(&id).map(|review| review.review_code))
+            .map(|code| code.to_string().contains(code_query))
+            .unwrap_or(false)
     {
         return true;
     }
@@ -3221,6 +3590,13 @@ fn post_keyword_matches(
                             .unwrap_or("")
                             .to_ascii_lowercase()
                             .contains(keyword_lower)
+                            || item.blocks.iter().any(|sub| match sub {
+                                oqqwall_rust_core::draft::DraftBlock::Paragraph { text }
+                                | oqqwall_rust_core::draft::DraftBlock::Comment { text } => {
+                                    text.to_ascii_lowercase().contains(keyword_lower)
+                                }
+                                _ => false,
+                            })
                     })
                 }
             })
@@ -3363,9 +3739,22 @@ fn verify_password(password: &str, password_hash: &str) -> bool {
         let mut hasher = Sha256::new();
         hasher.update(password.as_bytes());
         let digest = hasher.finalize();
-        return format!("{:x}", digest) == hex.to_ascii_lowercase();
+        let expected = format!("{:x}", digest);
+        let actual = hex.to_ascii_lowercase();
+        return constant_time_eq_bytes(expected.as_bytes(), actual.as_bytes());
     }
-    password == password_hash
+    constant_time_eq_bytes(password.as_bytes(), password_hash.as_bytes())
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn find_asset(path: &str) -> Option<&'static EmbeddedWebAsset> {

@@ -17,6 +17,9 @@ use std::collections::BTreeSet;
 
 const INPUT_STATUS_ACTIVE_MAX_MS: i64 = 30 * 60 * 1000;
 const SEND_TIMEOUT_RETRY_DELAY_MS: i64 = 30 * 1000;
+const STUCK_RENDER_TIMEOUT_MS: i64 = 2 * 60 * 1000;
+const STUCK_RENDER_RETRY_DELAY_MS: i64 = 15 * 1000;
+const STUCK_RENDER_MAX_ATTEMPTS: u32 = 3;
 
 pub fn decide_tick(state: &StateView, cmd: &TickCommand, config: &CoreConfig) -> Vec<Event> {
     let mut events = Vec::new();
@@ -24,6 +27,7 @@ pub fn decide_tick(state: &StateView, cmd: &TickCommand, config: &CoreConfig) ->
     events.extend(close_due_sessions(state, cmd, config));
     events.extend(trigger_review_delays(state, cmd));
     events.extend(retry_review_publish_failures(state, cmd));
+    events.extend(recover_stuck_renders(state, cmd));
     events.extend(retry_failed_renders(state, cmd));
     events.extend(retry_failed_media_fetches(state, cmd));
     events.extend(trigger_group_flush(state, cmd, config));
@@ -173,6 +177,35 @@ fn retry_review_publish_failures(state: &StateView, cmd: &TickCommand) -> Vec<Ev
         }
         events.push(Event::Review(ReviewEvent::ReviewPublishRequested {
             review_id: review.review_id,
+        }));
+    }
+    events
+}
+
+fn recover_stuck_renders(state: &StateView, cmd: &TickCommand) -> Vec<Event> {
+    let mut events = Vec::new();
+    for (post_id, post) in &state.posts {
+        if post.stage != PostStage::RenderRequested {
+            continue;
+        }
+        if cmd.now_ms.saturating_sub(post.created_at_ms) < STUCK_RENDER_TIMEOUT_MS {
+            continue;
+        }
+        let attempt = state
+            .render
+            .get(post_id)
+            .map(|meta| meta.last_attempt)
+            .unwrap_or(1)
+            .max(1);
+        if attempt >= STUCK_RENDER_MAX_ATTEMPTS {
+            continue;
+        }
+        let retry_at_ms = cmd.now_ms.saturating_add(STUCK_RENDER_RETRY_DELAY_MS);
+        events.push(Event::Render(RenderEvent::RenderFailed {
+            post_id: *post_id,
+            attempt,
+            retry_at_ms,
+            error: "render timed out in RenderRequested; auto-retrying".to_string(),
         }));
     }
     events

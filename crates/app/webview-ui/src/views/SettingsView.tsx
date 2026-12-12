@@ -45,6 +45,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api/client'
+import { NoiseFilterPanel, RenderStyleStudio } from './RenderAndFilterPanels'
 import {
   ACTION_LABELS,
   AgentCommandBlock,
@@ -56,6 +57,8 @@ import {
   AppConfigCommonSettings,
   AppConfigGroupSettings,
   AppConfigSettingsResponse,
+  DEFAULT_NOISE_FILTER,
+  DEFAULT_RENDER_STYLE,
   ListPostsResponse,
   ListReviewIdsResponse,
   MappingEntry,
@@ -1360,6 +1363,18 @@ function AppConfigSettingsView({
                     </div>
                   </div>
 
+                  <RenderStyleStudio
+                    style={activeGroup.render_style}
+                    watermarkText={activeGroup.watermark_text}
+                    onChange={(next) => updateGroupField('render_style', next)}
+                    onWatermarkChange={(next) => updateGroupField('watermark_text', next)}
+                  />
+
+                  <NoiseFilterPanel
+                    filter={activeGroup.noise_filter}
+                    onChange={(next) => updateGroupField('noise_filter', next)}
+                  />
+
                   <div className="config-card-grid">
                     <div className="config-subcard">
                       <StringListEditor
@@ -2553,6 +2568,18 @@ function RuntimeConfigWorkbench({
                   onRemove={(index) => removeGroupStringListItem('send_schedule', index)}
                 />
               </div>
+
+              <RenderStyleStudio
+                style={activeGroup.render_style}
+                watermarkText={activeGroup.watermark_text}
+                onChange={(next) => updateGroupField('render_style', next)}
+                onWatermarkChange={(next) => updateGroupField('watermark_text', next)}
+              />
+
+              <NoiseFilterPanel
+                filter={activeGroup.noise_filter}
+                onChange={(next) => updateGroupField('noise_filter', next)}
+              />
             </div>
           ) : null}
 
@@ -2854,6 +2881,8 @@ function buildDefaultConfigGroup(
     send_schedule: [],
     individual_image_in_posts: true,
     watermark_text: '',
+    render_style: { ...DEFAULT_RENDER_STYLE },
+    noise_filter: { ...DEFAULT_NOISE_FILTER, ignore_keywords: [...DEFAULT_NOISE_FILTER.ignore_keywords] },
     friend_add_message: common.friend_add_message,
     friend_request_window_sec: common.friend_request_window_sec,
     submission_session_enabled: true,

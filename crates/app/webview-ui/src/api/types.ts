@@ -427,6 +427,96 @@ export interface AppConfigCommonSettings {
   friend_add_message: string
 }
 
+export interface RenderStyleConfig {
+  preset: string
+  body_layout: string
+  canvas_width_px: number
+  bg_start_color: string
+  bg_end_color: string
+  card_bg_color: string
+  bubble_bg_color: string
+  accent_color: string
+  text_color: string
+  meta_color: string
+  card_radius: number
+  font_size: number
+  show_accent_bar: boolean
+  show_header_badge: boolean
+  show_footer: boolean
+  footer_text: string
+  watermark_opacity: number
+  watermark_font_size: number
+  watermark_angle: number
+  watermark_tile: number
+}
+
+export interface NoiseFilterConfig {
+  enabled: boolean
+  ignore_sticker_only: boolean
+  ignore_json_card_only: boolean
+  ignore_keywords: string[]
+  reply_hint: string
+}
+
+export const DEFAULT_RENDER_STYLE: RenderStyleConfig = {
+  preset: 'editorial_light',
+  body_layout: 'editorial',
+  canvas_width_px: 440,
+  bg_start_color: '',
+  bg_end_color: '',
+  card_bg_color: '',
+  bubble_bg_color: '',
+  accent_color: '',
+  text_color: '',
+  meta_color: '',
+  card_radius: 12,
+  font_size: 16,
+  show_accent_bar: false,
+  show_header_badge: true,
+  show_footer: true,
+  footer_text: '',
+  watermark_opacity: 0.06,
+  watermark_font_size: 30,
+  watermark_angle: -24,
+  watermark_tile: 280,
+}
+
+export const DEFAULT_NOISE_KEYWORDS: string[] = [
+  '谢谢',
+  '谢谢你',
+  '谢谢墙',
+  '谢谢墙墙',
+  '感谢',
+  '感谢墙墙',
+  '好滴',
+  '好的',
+  '好哒',
+  '收到',
+  'ok',
+  '你好',
+  '您好',
+  '在吗',
+  '在么',
+  '投稿',
+  '墙墙投稿',
+  '墙投稿',
+  '投个稿',
+  '不投稿',
+  '不发了',
+  '发错了',
+  '不用了',
+  '撤稿',
+  '麻烦撤稿',
+]
+
+export const DEFAULT_NOISE_FILTER: NoiseFilterConfig = {
+  enabled: false,
+  ignore_sticker_only: true,
+  ignore_json_card_only: true,
+  ignore_keywords: [...DEFAULT_NOISE_KEYWORDS],
+  reply_hint: '',
+}
+
 export interface AppConfigGroupSettings {
   group_id: string
   audit_group_id: string
@@ -442,6 +532,8 @@ export interface AppConfigGroupSettings {
   send_schedule: string[]
   individual_image_in_posts: boolean
   watermark_text: string
+  render_style: RenderStyleConfig
+  noise_filter: NoiseFilterConfig
   friend_add_message: string
   friend_request_window_sec: number
   submission_session_enabled: boolean
